@@ -64,8 +64,10 @@ test('existing owner invites from an older local recovery snapshot without losin
       { group, members: [owner.session.publicKey, newcomer] },
     );
     await dialog.getByRole('button', { name: 'Invite (1)', exact: true }).click();
-    await expect(dialog.getByRole('alert')).toContainText('changed since you opened this form');
-    await dialog.getByRole('button', { name: 'Cancel', exact: true }).click();
+    await expect(dialog).toBeHidden();
+    await expect(owner.page.getByTestId('group-details').getByRole('alert')).toContainText(
+      'changed since you opened this form',
+    );
     await owner.page.getByRole('button', { name: 'Refresh members', exact: true }).click();
     await expect(owner.page.locator(`.member[data-public-key="${existing}"]`)).toHaveCount(0);
     await addGroupMembersAndPublish(owner.page, [later]);

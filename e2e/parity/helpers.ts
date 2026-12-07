@@ -370,8 +370,10 @@ export async function addGroupMembersAndPublish(
   const dialog = await selectGroupInviteMembers(page, keys);
   await dialog.getByRole('button', { name: `Invite (${keys.length})`, exact: true }).click();
   if (partialDelivery) {
-    await expect(dialog.getByRole('alert')).toContainText('invitations need a retry');
-    await dialog.getByRole('button', { name: 'Cancel', exact: true }).click();
+    await expect(dialog).toBeHidden();
+    await expect(page.getByTestId('group-details').getByRole('alert')).toContainText(
+      'invitations need a retry',
+    );
     await expect(
       page.getByRole('button', { name: 'Retry relay', exact: true }).first(),
     ).toBeVisible();

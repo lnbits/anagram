@@ -1367,6 +1367,9 @@ export const useNostrStore = createStore('nostrStore', (onDispose) => {
       normalizeEventId,
       persistIncomingGroupEpochTicket,
       publishEventWithRelayStatuses,
+      // Republish the existing list; do not perform another recovery relay move.
+      publishGroupRelayList: publishGroupRelayListImpl,
+      publishGroupMetadata,
       publishGroupIdentitySecret: (groupPublicKey, encryptedPrivateKey, seedRelayUrls = []) =>
         publishGroupIdentitySecretRuntime(groupPublicKey, encryptedPrivateKey, seedRelayUrls),
       publishGroupMembershipFollowSet: (

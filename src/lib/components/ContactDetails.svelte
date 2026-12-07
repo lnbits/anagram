@@ -13,6 +13,7 @@
   import GroupDetails from './GroupDetails.svelte';
   import RelayInfo from './settings/RelayInfo.svelte';
   export let publicKey: string;
+  export let oninvitationstarted: () => void = () => {};
   export let onopen: (contact: ContactRecord) => Promise<void>;
   export let onback: (() => void) | undefined = undefined;
   const nostr = useNostrStore();
@@ -192,7 +193,7 @@
     {#if loading}<p>{$translate('contacts.loadingContacts')}</p>
     {:else if !contact}<p>{$translate('contacts.contactFoundPublicKey')}</p>
     {:else}
-      {#if contact.type === 'group'}<GroupDetails {publicKey} />{/if}
+      {#if contact.type === 'group'}<GroupDetails {publicKey} {oninvitationstarted} />{/if}
       <details open class="profile-section">
         <summary>{$translate('profile.userMetadataNip01')}</summary>
         <div class="fields">

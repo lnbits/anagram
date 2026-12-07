@@ -46,7 +46,10 @@ function setup() {
     exclusive: async (_key: string, action: () => Promise<unknown>) => action(),
     secretFor: vi.fn(async () => secret),
     current: vi.fn(async () => secret),
-    update: vi.fn(async () => secret),
+    update: vi.fn(async (_group: string, members: string[]) => {
+      secret.recovery_state.members = members;
+      return secret;
+    }),
     assertCurrent: vi.fn(async () => {}),
   };
   const deps = {
@@ -70,6 +73,13 @@ function setup() {
     normalizeEventId: (id: string) => id,
     toStoredNostrEvent: async (e: any) => e.rawEvent(),
     toIsoTimestampFromUnix: (n: number) => new Date(n * 1000).toISOString(),
+    publishGroupMetadata: vi.fn(async () => {}),
+    publishGroupRelayList: vi.fn(async (): Promise<RelaySaveStatus> => ({
+      relayUrls: ['wss://relay.example/'],
+      publishedRelayUrls: ['wss://relay.example/'],
+      failedRelayUrls: [],
+      errorMessage: null,
+    })),
     publishGroupMembershipFollowSet: vi.fn(),
     publishGroupMembershipRosterFollowSet: vi.fn(),
   };
@@ -78,12 +88,117 @@ function setup() {
     owner,
     member,
     secret,
+    contact,
     recovery,
     deps,
     runtime: createGroupEpochPublishRuntime(deps as any),
   };
 }
 describe('recoverable group membership publication', () => {
+  it.each(['add', 'remove'] as const)(
+    'republishes the committed relay list once before tickets when members %s',
+    async (change) => {
+      const f = setup();
+      f.contact.relays[0].read = false;
+      const keys =
+        change === 'add' ? [f.member.pubkey, NostrPrivateKeySigner.generate().pubkey] : [];
+      await f.runtime.publishGroupMemberChanges(f.group.pubkey, keys);
+      expect(f.deps.publishGroupRelayList).toHaveBeenCalledExactlyOnceWith(
+        f.group.pubkey,
+        f.contact.relays,
+        f.secret.recovery_state.relays,
+      );
+      expect(f.deps.publishGroupMetadata).toHaveBeenCalledExactlyOnceWith(
+        f.group.pubkey,
+        { name: 'Group', group: true },
+        f.secret.recovery_state.relays,
+      );
+      expect(f.deps.publishGroupMetadata.mock.invocationCallOrder[0]).toBeLessThan(
+        f.deps.giftWrapSignedEvent.mock.invocationCallOrder[0],
+      );
+      expect(f.recovery.update.mock.invocationCallOrder[0]).toBeLessThan(
+        f.deps.publishGroupRelayList.mock.invocationCallOrder[0],
+      );
+      expect(f.deps.publishGroupRelayList.mock.invocationCallOrder[0]).toBeLessThan(
+        f.deps.giftWrapSignedEvent.mock.invocationCallOrder[0],
+      );
+    },
+  );
+  it.each(['refused', 'unavailable'] as const)(
+    'still delivers epoch tickets and reports a %s relay-list publication',
+    async (failure) => {
+      const f = setup();
+      if (failure === 'unavailable')
+        f.deps.publishGroupRelayList.mockRejectedValue(new Error('Relay unavailable'));
+      else
+        f.deps.publishGroupRelayList.mockResolvedValue({
+          relayUrls: ['wss://relay.example/'],
+          publishedRelayUrls: [],
+          failedRelayUrls: ['wss://relay.example/'],
+          errorMessage: 'blocked: no',
+        });
+      await expect(
+        f.runtime.publishGroupMemberChanges(f.group.pubkey, [f.member.pubkey]),
+      ).rejects.toThrow('group relay list needs a retry');
+      expect(f.deps.giftWrapSignedEvent).toHaveBeenCalledTimes(2);
+      expect(f.deps.publishGroupRelayList).toHaveBeenCalledTimes(1);
+      expect(f.deps.publishGroupMembershipRosterFollowSet).toHaveBeenCalledTimes(1);
+    },
+  );
+  it('accepts discovery publication through one healthy relay when a replica is unavailable', async () => {
+    const f = setup();
+    f.deps.publishGroupRelayList.mockResolvedValue({
+      relayUrls: ['wss://relay.example/', 'wss://offline.example/'],
+      publishedRelayUrls: ['wss://relay.example/'],
+      failedRelayUrls: ['wss://offline.example/'],
+      errorMessage: 'Relay unavailable',
+    });
+    await expect(
+      f.runtime.publishGroupMemberChanges(f.group.pubkey, [f.member.pubkey]),
+    ).resolves.toMatchObject({ attemptedMemberCount: 2 });
+    expect(f.deps.publishGroupMetadata).toHaveBeenCalledTimes(1);
+    expect(f.deps.giftWrapSignedEvent).toHaveBeenCalledTimes(2);
+  });
+  it('publishes only public profile fields, excluding private contact state', async () => {
+    const f = setup();
+    const publicFields = {
+      name: 'Public name',
+      about: 'About',
+      picture: 'https://example.com/picture',
+      display_name: 'Display',
+      website: 'https://example.com',
+      banner: 'https://example.com/banner',
+      nip05: 'group@example.com',
+      lud06: 'lnurl',
+      lud16: 'group@example.com',
+      bot: true,
+      birthday: { year: 2020, month: 1, day: 1 },
+    };
+    Object.assign(f.contact.meta, publicFields, {
+      group_members: [f.owner.pubkey, f.member.pubkey],
+      group_recovery_conflicts: ['private recovery'],
+      muted: true,
+      pinned: 'a'.repeat(64),
+      pinned_created_at: 123,
+    });
+    await f.runtime.publishGroupMemberChanges(f.group.pubkey, [f.member.pubkey]);
+    expect(f.deps.publishGroupMetadata).toHaveBeenCalledExactlyOnceWith(
+      f.group.pubkey,
+      { ...publicFields, group: true },
+      f.secret.recovery_state.relays,
+    );
+  });
+  it('still delivers tickets and the relay list when profile publication fails', async () => {
+    const f = setup();
+    f.deps.publishGroupMetadata.mockRejectedValue(new Error('blocked: no'));
+    await expect(
+      f.runtime.publishGroupMemberChanges(f.group.pubkey, [f.member.pubkey]),
+    ).rejects.toThrow('group profile needs a retry');
+    expect(f.deps.giftWrapSignedEvent).toHaveBeenCalledTimes(2);
+    expect(f.deps.publishGroupRelayList).toHaveBeenCalledTimes(1);
+    expect(f.deps.publishGroupMetadata).toHaveBeenCalledTimes(1);
+    expect(f.deps.publishGroupMembershipRosterFollowSet).toHaveBeenCalledTimes(1);
+  });
   it('resends an existing member ticket without rotating the epoch or rewriting membership', async () => {
     const f = setup();
     const before = JSON.stringify(f.secret);
@@ -98,6 +213,8 @@ describe('recoverable group membership publication', () => {
     expect(JSON.stringify(f.secret)).toBe(before);
     expect(f.recovery.update).not.toHaveBeenCalled();
     expect(f.deps.publishGroupMembershipFollowSet).not.toHaveBeenCalled();
+    expect(f.deps.publishGroupRelayList).not.toHaveBeenCalled();
+    expect(f.deps.publishGroupMetadata).not.toHaveBeenCalled();
   });
   it('does not distribute keys or overwrite membership when recovery state cannot be committed', async () => {
     const f = setup();

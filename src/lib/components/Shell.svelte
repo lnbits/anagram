@@ -2053,6 +2053,7 @@
         {/if}
       {:else if $state.selected}{#key $state.selected.publicKey}<ContactDetails
             publicKey={$state.selected.publicKey}
+            oninvitationstarted={() => (modal = '')}
             onopen={async (contact) => {
               modal = '';
               await openContactChat(contact);

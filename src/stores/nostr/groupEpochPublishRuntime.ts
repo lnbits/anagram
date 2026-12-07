@@ -12,6 +12,7 @@ import { GROUP_PRIVATE_KEY_CONTACT_META_KEY } from '#src/stores/nostr/constants.
 import type {
   GroupIdentitySecretContent,
   PublishGroupMemberChangesResult,
+  PublishUserMetadataInput,
   RelayPublishStatusesResult,
   RelaySaveStatus,
   RotateGroupEpochResult,
@@ -21,7 +22,7 @@ import {
   resolveGroupPublishRelayUrlsValue,
 } from '#src/stores/nostr/valueUtils.ts';
 import type { MessageRelayStatus } from '#src/types/chat.ts';
-import type { ContactRecord } from '#src/types/contact.ts';
+import type { ContactRecord, ContactRelay } from '#src/types/contact.ts';
 
 interface GroupEpochPublishRuntimeDeps {
   recovery: ReturnType<typeof createGroupRecoveryRuntime>;
@@ -88,6 +89,16 @@ interface GroupEpochPublishRuntimeDeps {
     encryptedPrivateKey: string,
     seedRelayUrls?: string[],
   ) => Promise<RelaySaveStatus>;
+  publishGroupMetadata: (
+    groupPublicKey: string,
+    metadata: PublishUserMetadataInput,
+    seedRelayUrls?: string[],
+  ) => Promise<void>;
+  publishGroupRelayList: (
+    groupPublicKey: string,
+    relayEntries: ContactRelay[],
+    publishRelayUrls: string[],
+  ) => Promise<RelaySaveStatus>;
   publishGroupMembershipFollowSet: (
     groupPublicKey: string,
     memberPublicKeys: string[],
@@ -119,6 +130,8 @@ export function createGroupEpochPublishRuntime({
   persistIncomingGroupEpochTicket,
   publishEventWithRelayStatuses,
   publishGroupIdentitySecret,
+  publishGroupRelayList,
+  publishGroupMetadata,
   publishGroupMembershipFollowSet,
   publishGroupMembershipRosterFollowSet,
   toIsoTimestampFromUnix,
@@ -177,6 +190,52 @@ export function createGroupEpochPublishRuntime({
         }
         next = await recovery.update(group, members, false, rotate);
       } else await recovery.assertCurrent(group);
+      // Refresh discovery once per membership operation, before delivering tickets.
+      // Use the committed relay set and preserve its existing read/write flags.
+      let relayListNeedsRetry = false;
+      try {
+        const contact = await contactsService.getContactByPublicKey(group);
+        if (getLoggedInPublicKeyHex() !== account) throw new Error('The active account changed.');
+        const entries = next.recovery_state!.relays.map(
+          (url) =>
+            contact?.relays?.find((entry) => entry.url === url) ?? { url, read: true, write: true },
+        );
+        const status = await publishGroupRelayList(group, entries, next.recovery_state!.relays);
+        relayListNeedsRetry = !status.publishedRelayUrls.length;
+      } catch {
+        relayListNeedsRetry = true;
+      }
+      if (getLoggedInPublicKeyHex() !== account) throw new Error('The active account changed.');
+      let profileNeedsRetry = false;
+      try {
+        const contact = await contactsService.getContactByPublicKey(group);
+        if (getLoggedInPublicKeyHex() !== account) throw new Error('The active account changed.');
+        if (!contact) throw new Error('Group contact not found.');
+        // Contact metadata also contains private group state. Copy only public
+        // profile fields; the existing publisher preserves the current pin.
+        const profile: PublishUserMetadataInput = { group: true };
+        for (const field of [
+          'name',
+          'about',
+          'picture',
+          'display_name',
+          'website',
+          'banner',
+          'nip05',
+          'lud06',
+          'lud16',
+          'bot',
+          'birthday',
+        ] as const) {
+          if (contact.meta[field] !== undefined)
+            Object.assign(profile, { [field]: contact.meta[field] });
+        }
+        profile.name ||= contact.name;
+        await publishGroupMetadata(group, profile, next.recovery_state!.relays);
+      } catch {
+        profileNeedsRetry = true;
+      }
+      if (getLoggedInPublicKeyHex() !== account) throw new Error('The active account changed.');
       const failed: string[] = [];
       const published = new Set<string>();
       // Re-send all current tickets on retry: a partial prior delivery must not be skipped.
@@ -199,6 +258,23 @@ export function createGroupEpochPublishRuntime({
         members.filter((p) => p !== account),
         next.recovery_state!.relays,
       );
+      // Discovery failures must not prevent remaining members from receiving
+      // their new epoch tickets after membership has already been committed.
+      if (relayListNeedsRetry || profileNeedsRetry)
+        throw new Error(
+          'Membership saved, but ' +
+            [
+              relayListNeedsRetry
+                ? 'the group relay list needs a retry. Use Save group relays in the Relays tab.'
+                : '',
+              profileNeedsRetry
+                ? 'the group profile needs a retry. Save it again in the Profile tab.'
+                : '',
+            ]
+              .filter(Boolean)
+              .join(' ') +
+            (failed.length ? ` ${failed.length} invitations need a retry in the Members tab.` : ''),
+        );
       return {
         epochNumber: next.epoch_number!,
         createdNewEpoch: next.epoch_number !== secret.epoch_number,

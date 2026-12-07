@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { reportActionFeedback } from '#src/lib/platform/ui.ts';
   import GroupProfileFields from './GroupProfileFields.svelte';
   import DetailTabs from './DetailTabs.svelte';
   import RelayEditor from './RelayEditor.svelte';
@@ -28,6 +29,7 @@
   $: imageUploading = pictureUploading || bannerUploading;
 
   export let publicKey: string;
+  export let oninvitationstarted: () => void = () => {};
   const nostr = useNostrStore();
   const version = toStore(() => nostr.contactListVersion);
   let contact: ContactRecord | null = null;
@@ -191,10 +193,10 @@
   }
   async function publishMembers(keys: string[], rotate = false) {
     if (!reviewedStateId) throw new Error('Refresh recovery before editing group membership.');
-    const result = rotate
-      ? await nostr.rotateGroupEpochAndSendTickets(publicKey, keys, [], reviewedStateId)
-      : await nostr.publishGroupMemberChanges(publicKey, keys, [], reviewedStateId);
-    await load(true);
+    const result = await (rotate
+      ? nostr.rotateGroupEpochAndSendTickets(publicKey, keys, [], reviewedStateId)
+      : nostr.publishGroupMemberChanges(publicKey, keys, [], reviewedStateId)
+    ).finally(() => load(true));
     if (result.failedMemberPubkeys.length)
       throw new Error(
         `Membership saved, but ${result.failedMemberPubkeys.length} invitations need a retry. Use Resend invitation below.`,
@@ -225,21 +227,51 @@
   }
   async function inviteMembers(keys: string[], hideEarlierMessages = false) {
     if (!owner || busy) throw new Error('Group membership cannot be updated right now.');
+    if (!reviewedStateId) throw new Error('Refresh recovery before editing group membership.');
+    // Capture the reviewed form before closing it. Delivery must not depend on
+    // this component remaining mounted or on the next group the user opens.
+    const group = publicKey;
+    const account = nostr.getLoggedInPublicKeyHex();
+    const name = contact?.name || 'Private group';
+    const stateId = reviewedStateId;
+    const members = [...new Set([...reviewedMemberKeys, ...keys])];
+    const rotate = hideEarlierMessages && keys.some((key) => !reviewedMemberKeys.includes(key));
+    const currentAccount = () => account === nostr.getLoggedInPublicKeyHex();
+    const currentView = () => mounted && publicKey === group && currentAccount();
     busy = true;
+    inviting = false;
     error = '';
     notice = '';
-    try {
-      // Preserve the reviewed membership and its concurrent-update guard.
-      const hasNewMembers = keys.some((key) => !reviewedMemberKeys.includes(key));
-      await publishMembers(
-        [...new Set([...reviewedMemberKeys, ...keys])],
-        hideEarlierMessages && hasNewMembers,
-      );
-      await useChatStore().reload();
-      notice = 'Invitations sent';
-    } finally {
-      busy = false;
-    }
+    reportActionFeedback(`Inviting members to ${name}… You can keep using Anagram.`);
+    void (async () => {
+      const result = await (rotate
+        ? nostr.rotateGroupEpochAndSendTickets(group, members, [], stateId)
+        : nostr.publishGroupMemberChanges(group, members, [], stateId)
+      ).finally(async () => {
+        // A discovery publication may fail after membership was committed.
+        if (!currentAccount()) return;
+        await useChatStore().reload();
+        if (currentView()) await load(true);
+      });
+      if (!currentAccount()) return;
+      if (result.failedMemberPubkeys.length)
+        throw new Error(
+          `Membership saved, but ${result.failedMemberPubkeys.length} invitations need a retry. Check the group's Members tab.`,
+        );
+      if (currentView()) notice = 'Invitations sent';
+      reportActionFeedback(`Invitations sent to ${name}`);
+    })()
+      .catch((cause) => {
+        if (!currentAccount()) return;
+        const message =
+          cause instanceof Error ? cause.message : 'Unable to invite members. Please retry.';
+        if (currentView()) error = message;
+        reportActionFeedback({ message: `${name}: ${message}`, type: 'negative' });
+      })
+      .finally(() => {
+        if (currentView()) busy = false;
+      });
+    oninvitationstarted();
   }
   async function removeMember(memberPublicKey: string) {
     if (!owner || memberPublicKey === nostr.getLoggedInPublicKeyHex())

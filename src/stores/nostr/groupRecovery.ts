@@ -147,12 +147,15 @@ export function recoveryHeads(records: GroupRecoveryRecord[]): GroupRecoveryReco
       const previous = byId.get(parent);
       if (
         parent === id ||
-        !previous ||
-        previous.state.epoch > state.epoch ||
-        (previous.state.epoch === state.epoch &&
-          previous.state.epoch_revision !== state.epoch_revision)
+        (previous &&
+          (previous.state.epoch > state.epoch ||
+            (previous.state.epoch === state.epoch &&
+              previous.state.epoch_revision !== state.epoch_revision)))
       )
-        throw new Error('Group recovery history is incomplete. Try the other group relays.');
+        throw new Error('Invalid group recovery history: inconsistent parent or epoch.');
+      // Every authenticated record contains the complete membership and epoch.
+      // A pruned ancestor does not invalidate that snapshot. Validate links we
+      // can see and retain disconnected heads for explicit reconciliation.
       parents.add(parent);
     }
   }

@@ -297,14 +297,19 @@ export function createGroupRecoveryRuntime(d: Dependencies) {
               if (controller.signal.aborted || records.length !== events.size) return;
               const merged = new Map(observed.get(signer.pubkey));
               for (const record of records) merged.set(record.id, record);
-              // A fast replica may retain only the newest update. Do not cancel
-              // slower reads until all observed records have their signed ancestors.
               recoveryHeads([...merged.values()]);
+              // Preserve the chance to recover historical keys from slower replicas.
+              // Missing ancestors are optional once the existing reads finish.
+              if (
+                [...merged.values()].some((record) =>
+                  record.state.parents.some((parent) => !merged.has(parent)),
+                )
+              ) return;
               ready();
             })
             .catch(() => {
               // Keep waiting for other replicas. Final validation below still
-              // rejects missing ancestors or invalid records after reads finish.
+              // rejects invalid records after reads finish.
             });
         }, 300);
       }
@@ -325,7 +330,7 @@ export function createGroupRecoveryRuntime(d: Dependencies) {
     const merged = new Map(observed.get(signer.pubkey));
     for (const record of records) merged.set(record.id, record);
     const verified = [...merged.values()];
-    const heads = recoveryHeads(verified); // Still require a complete, signed chain back to genesis.
+    const heads = recoveryHeads(verified); // Validate available links and preserve every head.
     const knownConflicts = contact?.meta.group_recovery_conflicts ?? [];
     if (knownConflicts.some((id) => !merged.has(id)))
       throw new Error(

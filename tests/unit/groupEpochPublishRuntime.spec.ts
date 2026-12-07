@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import NostrClient, { NostrPrivateKeySigner } from '#src/lib/nostr/client.ts';
 import { contactsService } from '#src/services/contactsService.ts';
+import type { RelaySaveStatus } from '#src/stores/nostr/types.ts';
 import { createGroupEpochPublishRuntime } from '#src/stores/nostr/groupEpochPublishRuntime.ts';
 
 afterEach(() => vi.restoreAllMocks());
@@ -48,12 +49,12 @@ function setup() {
     giftWrapSignedEvent: vi.fn(async (event: any) => event),
     ensureRelayConnections: vi.fn(async () => {}),
     publishEventWithRelayStatuses: vi.fn(async () => ({ relayStatuses: [], error: null })),
-    buildRelaySaveStatus: () => ({
+    buildRelaySaveStatus: vi.fn((): RelaySaveStatus => ({
       relayUrls: [],
       publishedRelayUrls: [],
       failedRelayUrls: [],
       errorMessage: null,
-    }),
+    })),
     appendRelayStatusesToGroupMemberTicketEvent: vi.fn(async () => {}),
     buildPendingOutboundRelayStatuses: () => [],
     buildFailedOutboundRelayStatuses: () => [],
@@ -134,6 +135,28 @@ describe('recoverable group membership publication', () => {
       'Replace group master',
     );
     expect(f.recovery.update).not.toHaveBeenCalled();
+  });
+  it('retries partial ticket delivery with the same epoch and key', async () => {
+    const f = setup();
+    const delivered: RelaySaveStatus = {
+      relayUrls: ['wss://relay.example/'],
+      publishedRelayUrls: ['wss://relay.example/'],
+      failedRelayUrls: [],
+      errorMessage: null,
+    };
+    f.deps.buildRelaySaveStatus.mockReturnValueOnce(delivered);
+    const partial = await f.runtime.publishGroupMemberChanges(f.group.pubkey, [f.member.pubkey]);
+    expect(partial.deliveredMemberCount).toBe(1);
+    expect(partial.failedMemberPubkeys).toHaveLength(1);
+    f.deps.buildRelaySaveStatus.mockReturnValue(delivered);
+    const retried = await f.runtime.publishGroupMemberChanges(f.group.pubkey, [f.member.pubkey]);
+    expect(retried.deliveredMemberCount).toBe(2);
+    expect(retried.failedMemberPubkeys).toEqual([]);
+    expect(f.recovery.update).not.toHaveBeenCalled();
+    const tickets = f.deps.giftWrapSignedEvent.mock.calls.map(([event]) => event);
+    expect(tickets).toHaveLength(4);
+    expect(tickets.every((event) => event.content === f.secret.epoch_privkey &&
+      event.tags.some((tag: string[]) => tag[0] === 'epoch' && tag[1] === '1'))).toBe(true);
   });
   it('reports unacknowledged ticket deliveries instead of treating them as success', async () => {
     const f = setup();

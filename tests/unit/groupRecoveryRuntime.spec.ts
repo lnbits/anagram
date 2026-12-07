@@ -402,7 +402,7 @@ describe('group recovery journal', () => {
     expect(removed.epoch_privkey).not.toBe(added.epoch_privkey);
   });
 
-  it('does not change membership when all replicas are missing a signed parent', async () => {
+  it('removes a member after restart when every relay has pruned older recovery records', async () => {
     const f = fixture();
     const urls = ['wss://relay.example/', 'wss://second.example/'];
     const group = await f.runtime.create(phrase, 'Group', '', urls);
@@ -410,13 +410,52 @@ describe('group recovery journal', () => {
     const added = await f.runtime.update(group.group_pubkey, [f.owner.pubkey, member]);
     for (const url of urls) f.storedOn.set(url, new Set([added.recovery_state_id!]));
     f.publish.mockClear();
-    f.persistEpoch.mockClear();
     const reloaded = createGroupRecoveryRuntime(f.dependencies);
-    await expect(reloaded.update(group.group_pubkey, [f.owner.pubkey])).rejects.toThrow(
-      'Group recovery history is incomplete',
-    );
+    const removed = await reloaded.update(group.group_pubkey, [f.owner.pubkey]);
+    expect(removed.epoch_number).toBe(added.epoch_number! + 1);
+    expect(removed.epoch_privkey).not.toBe(added.epoch_privkey);
+    expect(removed.recovery_state!.members).toEqual([f.owner.pubkey]);
+    expect(removed.recovery_state!.parents).toEqual([added.recovery_state_id]);
+    expect(f.publish.mock.calls.some(([event]) => event.id === group.recovery_state_id)).toBe(false);
+    const restored = await createGroupRecoveryRuntime(f.dependencies).inspect(phrase, urls);
+    expect(restored.heads.map((head) => head.id)).toEqual([removed.recovery_state_id]);
+    expect((await createGroupRecoveryRuntime(f.dependencies).current(
+      group.group_pubkey, removed.recovery_state_id,
+    )).epoch_privkey).toBe(removed.epoch_privkey);
+  });
+
+  it('rejects a stale reviewed snapshot when the newer snapshot has no available ancestors', async () => {
+    const f = fixture();
+    const url = 'wss://relay.example/';
+    const group = await f.runtime.create(phrase, 'Group', '', [url]);
+    const next = await f.runtime.update(group.group_pubkey, [f.owner.pubkey], false, true);
+    f.storedOn.set(url, new Set([next.recovery_state_id!]));
+    await f.dependencies.saveContact(group.group_pubkey, JSON.stringify(group));
+    f.publish.mockClear();
+    const reloaded = createGroupRecoveryRuntime(f.dependencies);
+    await expect(reloaded.update(group.group_pubkey, [f.owner.pubkey])).rejects.toThrow('state has changed');
+    await expect(reloaded.current(group.group_pubkey, group.recovery_state_id)).rejects.toThrow('state changed');
     expect(f.publish).not.toHaveBeenCalled();
-    expect(f.persistEpoch).not.toHaveBeenCalled();
+  });
+
+  it('requires reconciliation for disconnected signed snapshots even when one has a higher epoch', async () => {
+    const f = fixture();
+    const url = 'wss://relay.example/';
+    const group = await f.runtime.create(phrase, 'Group', '', [url]);
+    const first = await f.runtime.update(group.group_pubkey, [f.owner.pubkey], false, true);
+    const second = await f.runtime.update(group.group_pubkey, [f.owner.pubkey], false, true);
+    // A missing intermediate record prevents proving that these snapshots are related.
+    f.storedOn.set(url, new Set([group.recovery_state_id!, second.recovery_state_id!]));
+    expect(first.recovery_state_id).not.toBe(second.recovery_state_id);
+    f.publish.mockClear();
+    const reloaded = createGroupRecoveryRuntime(f.dependencies);
+    await expect(reloaded.update(group.group_pubkey, [f.owner.pubkey])).rejects.toThrow('Conflicting');
+    expect(f.publish).not.toHaveBeenCalled();
+    const reconciled = await reloaded.refresh(group.group_pubkey, true);
+    expect(reconciled.epoch_number).toBe(second.epoch_number! + 1);
+    expect(new Set(reconciled.recovery_state!.parents)).toEqual(
+      new Set([group.recovery_state_id, second.recovery_state_id]),
+    );
   });
 
   it('ordinary sending checks local keys without requiring a recovery relay read', async () => {

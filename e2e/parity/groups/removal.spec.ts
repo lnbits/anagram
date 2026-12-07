@@ -7,6 +7,7 @@ import {
   bootstrapUser,
   createGroup,
   disposeUsers,
+  E2E_RELAY_URL,
   expectNoUnexpectedBrowserErrors,
   navigateToChat,
   openGroupContact,
@@ -23,95 +24,128 @@ import {
 
 // Each scenario owns its accounts; a failure must not skip other coverage.
 
-test('group member removal rotates epoch and blocks removed members from new messages', async ({
-  browser,
-}) => {
-  const owner = await bootstrapUser(browser, TEST_ACCOUNTS.groupRemovalOwner);
-  const survivingMember = await bootstrapUser(browser, TEST_ACCOUNTS.groupRemovalBob);
-  const removedMember = await bootstrapUser(browser, TEST_ACCOUNTS.groupRemovalCharlie);
+for (const prunedHistory of [false, true]) {
+  test(`group member removal rotates epoch and blocks removed members from new messages (pruned history: ${prunedHistory})`, async ({
+    browser,
+  }) => {
+    const owner = await bootstrapUser(browser, TEST_ACCOUNTS.groupRemovalOwner);
+    const survivingMember = await bootstrapUser(browser, TEST_ACCOUNTS.groupRemovalBob);
+    const removedMember = await bootstrapUser(browser, TEST_ACCOUNTS.groupRemovalCharlie);
 
-  try {
-    const groupName = `Removal Group ${Date.now()}`;
-    const groupPublicKey = await createGroup(owner.page, {
-      name: groupName,
-      about: 'Group epoch rotation coverage',
-    });
-    const initialMessage = `before-removal-${Date.now()}`;
-    const postRemovalMessage = `after-removal-${Date.now()}`;
+    try {
+      const groupName = `Removal Group ${Date.now()}`;
+      const groupPublicKey = await createGroup(owner.page, {
+        name: groupName,
+        about: 'Group epoch rotation coverage',
+      });
+      const initialMessage = `before-removal-${Date.now()}`;
+      const postRemovalMessage = `after-removal-${Date.now()}`;
 
-    await addGroupMembersAndPublish(owner.page, [
-      survivingMember.session.publicKey,
-      removedMember.session.publicKey,
-    ]);
+      await addGroupMembersAndPublish(owner.page, [
+        survivingMember.session.publicKey,
+        removedMember.session.publicKey,
+      ]);
 
-    await openRequests(survivingMember.page, { publicKey: groupPublicKey });
-    await expect(
-      survivingMember.page.locator(
-        `[data-testid="chat-request-item"][data-chat-public-key="${groupPublicKey}"]`,
-      ),
-    ).toContainText('This is an invitation to a group.');
-    await acceptFirstRequest(survivingMember.page, { publicKey: groupPublicKey });
+      await openRequests(survivingMember.page, { publicKey: groupPublicKey });
+      await expect(
+        survivingMember.page.locator(
+          `[data-testid="chat-request-item"][data-chat-public-key="${groupPublicKey}"]`,
+        ),
+      ).toContainText('This is an invitation to a group.');
+      await acceptFirstRequest(survivingMember.page, { publicKey: groupPublicKey });
 
-    await openRequests(removedMember.page, { publicKey: groupPublicKey });
-    await expect(
-      removedMember.page.locator(
-        `[data-testid="chat-request-item"][data-chat-public-key="${groupPublicKey}"]`,
-      ),
-    ).toContainText('This is an invitation to a group.');
-    await acceptFirstRequest(removedMember.page, { publicKey: groupPublicKey });
+      await openRequests(removedMember.page, { publicKey: groupPublicKey });
+      await expect(
+        removedMember.page.locator(
+          `[data-testid="chat-request-item"][data-chat-public-key="${groupPublicKey}"]`,
+        ),
+      ).toContainText('This is an invitation to a group.');
+      await acceptFirstRequest(removedMember.page, { publicKey: groupPublicKey });
 
-    await navigateToChat(owner.page, groupPublicKey);
-    await sendMessage(owner.page, initialMessage, {
-      chatId: groupPublicKey,
-    });
-    await navigateToChat(survivingMember.page, groupPublicKey);
-    await waitForThreadMessage(survivingMember.page, initialMessage, {
-      chatId: groupPublicKey,
-    });
-    await navigateToChat(removedMember.page, groupPublicKey);
-    await waitForThreadMessage(removedMember.page, initialMessage, {
-      chatId: groupPublicKey,
-    });
+      await navigateToChat(owner.page, groupPublicKey);
+      await sendMessage(owner.page, initialMessage, {
+        chatId: groupPublicKey,
+      });
+      await navigateToChat(survivingMember.page, groupPublicKey);
+      await waitForThreadMessage(survivingMember.page, initialMessage, {
+        chatId: groupPublicKey,
+      });
+      await navigateToChat(removedMember.page, groupPublicKey);
+      await waitForThreadMessage(removedMember.page, initialMessage, {
+        chatId: groupPublicKey,
+      });
 
-    await openGroupContact(survivingMember.page, groupPublicKey);
-    await survivingMember.page.getByRole('tab', { name: 'Members', exact: true }).click();
-    await expect(survivingMember.page.getByTestId('group-remove-member')).toHaveCount(0);
-    await openGroupContact(owner.page, groupPublicKey);
-    await owner.page.getByRole('tab', { name: 'Members', exact: true }).click();
-    await expect(
-      owner.page
-        .locator(`.member[data-public-key="${owner.session.publicKey}"]`)
-        .getByRole('button', { name: 'Remove member', exact: true }),
-    ).toHaveCount(0);
-    await expect(owner.page.getByLabel('Member public keys')).toHaveCount(0);
-    await expect(
-      owner.page.getByRole('button', { name: 'Update members', exact: true }),
-    ).toHaveCount(0);
-    await removeGroupMemberAndPublish(owner.page, removedMember.session.publicKey);
-    await expect(
-      owner.page.locator(`.member[data-public-key="${survivingMember.session.publicKey}"]`),
-    ).toBeVisible();
-    await openGroupEpochsTab(owner.page);
-    await expect.poll(() => readGroupEpochNumbers(owner.page), { timeout: 12_000 }).toEqual([1, 0]);
+      let prunedRecords = 0;
+      if (prunedHistory) {
+        // Simulate a relay that no longer retains the original recovery record.
+        // Reload the owner so an in-memory journal cannot conceal the missing record.
+        await owner.page.routeWebSocket(E2E_RELAY_URL, (socket) => {
+          const server = socket.connectToServer();
+          server.onMessage((message) => {
+            const frame = JSON.parse(String(message));
+            const event = frame[0] === 'EVENT' ? frame[2] : null;
+            if (
+              event?.pubkey === groupPublicKey &&
+              event.kind === 30078 &&
+              event.tags.some(
+                (tag: string[]) =>
+                  tag[0] === 'd' && tag[1] === `anagram-group-recovery-v1:${'0'.repeat(64)}`,
+              )
+            ) {
+              prunedRecords++;
+              return;
+            }
+            socket.send(message);
+          });
+        });
+        await reloadAndWaitForApp(owner.page);
+        await navigateToChat(owner.page, groupPublicKey);
+        await waitForThreadMessage(owner.page, initialMessage, { chatId: groupPublicKey });
+      }
 
-    await navigateToChat(owner.page, groupPublicKey);
-    await sendMessage(owner.page, postRemovalMessage, {
-      chatId: groupPublicKey,
-    });
-    await navigateToChat(survivingMember.page, groupPublicKey);
-    await waitForThreadMessage(survivingMember.page, postRemovalMessage, {
-      chatId: groupPublicKey,
-    });
-    await navigateToChat(removedMember.page, groupPublicKey);
-    await waitForNoThreadMessage(removedMember.page, postRemovalMessage, {
-      chatId: groupPublicKey,
-      timeoutMs: 6_000,
-    });
-    await expectNoUnexpectedBrowserErrors([owner, survivingMember, removedMember]);
-  } finally {
-    await disposeUsers(owner, survivingMember, removedMember);
-  }
-});
+      await openGroupContact(survivingMember.page, groupPublicKey);
+      await survivingMember.page.getByRole('tab', { name: 'Members', exact: true }).click();
+      await expect(survivingMember.page.getByTestId('group-remove-member')).toHaveCount(0);
+      await openGroupContact(owner.page, groupPublicKey);
+      await owner.page.getByRole('tab', { name: 'Members', exact: true }).click();
+      await expect(
+        owner.page
+          .locator(`.member[data-public-key="${owner.session.publicKey}"]`)
+          .getByRole('button', { name: 'Remove member', exact: true }),
+      ).toHaveCount(0);
+      await expect(owner.page.getByLabel('Member public keys')).toHaveCount(0);
+      await expect(
+        owner.page.getByRole('button', { name: 'Update members', exact: true }),
+      ).toHaveCount(0);
+      await removeGroupMemberAndPublish(owner.page, removedMember.session.publicKey);
+      await expect(
+        owner.page.locator(`.member[data-public-key="${survivingMember.session.publicKey}"]`),
+      ).toBeVisible();
+      await openGroupEpochsTab(owner.page);
+      await expect
+        .poll(() => readGroupEpochNumbers(owner.page), { timeout: 12_000 })
+        .toEqual([1, 0]);
+
+      await navigateToChat(owner.page, groupPublicKey);
+      await sendMessage(owner.page, postRemovalMessage, {
+        chatId: groupPublicKey,
+      });
+      await navigateToChat(survivingMember.page, groupPublicKey);
+      await waitForThreadMessage(survivingMember.page, postRemovalMessage, {
+        chatId: groupPublicKey,
+      });
+      await navigateToChat(removedMember.page, groupPublicKey);
+      await waitForNoThreadMessage(removedMember.page, postRemovalMessage, {
+        chatId: groupPublicKey,
+        timeoutMs: 6_000,
+      });
+      if (prunedHistory) expect(prunedRecords).toBeGreaterThan(0);
+      await expectNoUnexpectedBrowserErrors([owner, survivingMember, removedMember]);
+    } finally {
+      await disposeUsers(owner, survivingMember, removedMember);
+    }
+  });
+}
 
 test('removed group member stays blocked after hard reload and cannot deliver new group messages', async ({
   browser,

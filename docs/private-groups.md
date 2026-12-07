@@ -12,6 +12,7 @@ Private groups use Nostr NIP-171 (currently in draft) over NIP-17, NIP-44 and NI
 - Owners can restore groups using the master-key.
 - One owner per group is recommended. Sharing the master-key grants permanent co-owner access.
 - Recovery changes try all configured relays and need one relay to save the complete update. Unavailable replicas do not block a healthy one; known conflicts still require reconciliation.
+- Each authenticated recovery record contains the full membership and current epoch. Missing historical records do not block management from a single valid current snapshot. Disconnected or conflicting snapshots require explicit reconciliation; timestamps do not choose a winner. Missing historical descriptors can limit old-key recovery on a fresh device, but stored keys are retained.
 - Ordinary sending uses locally verified membership and epoch keys. An unavailable relay may hold an unseen newer change.
 
 ## Messages

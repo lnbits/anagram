@@ -78,7 +78,7 @@ describe('group seed recovery', () => {
     ).toThrow('mismatched');
     expect(() => parseGroupRecoveryBackup('x'.repeat(65537))).toThrow('too large');
   });
-  it('rejects malformed recovery state and missing or non-monotonic ancestors', () => {
+  it('rejects malformed recovery state and inconsistent available ancestors', () => {
     const root = record(owner);
     expect(normalizeRecoveryState(root.state)).toEqual(root.state);
     expect(() => normalizeRecoveryState({ ...root.state, owners: [] })).toThrow();
@@ -86,9 +86,23 @@ describe('group seed recovery', () => {
     expect(() =>
       normalizeRecoveryState({ ...root.state, relays: ['https://example.com'] }),
     ).toThrow();
-    expect(() => recoveryHeads([record(alice, 1, [owner])])).toThrow('incomplete');
+    expect(recoveryHeads([record(alice, 1, [owner])])).toEqual([record(alice, 1, [owner])]);
     expect(() => recoveryHeads([root, record(alice, 0, [owner])])).not.toThrow();
     expect(() => recoveryHeads([root, record(alice, 1, [alice])])).toThrow();
+  });
+  it('accepts a signed snapshot without ancestors but does not choose between disconnected heads', () => {
+    const older = record(owner);
+    const current = record(alice, 2, ['d'.repeat(64)], [owner]);
+    expect(recoveryHeads([current])).toEqual([current]);
+    expect(recoveryHeads([older, current])).toHaveLength(2);
+    const fork = record(bob, 3, ['e'.repeat(64)], [owner, bob]);
+    expect(recoveryHeads([current, fork])).toEqual([current, fork]);
+    expect(safeRecoveryMembers([current, fork])).toEqual([owner]);
+  });
+  it('still rejects epoch rollback and key changes within an available parent edge', () => {
+    const parent = record(alice, 2, [owner]);
+    expect(() => recoveryHeads([parent, record(bob, 1, [alice])])).toThrow('inconsistent');
+    expect(() => recoveryHeads([parent, record(bob, 2, [alice])])).toThrow('inconsistent');
   });
   it('detects concurrent owners and reconciles removals instead of choosing the latest timestamp', () => {
     const root = record(owner);

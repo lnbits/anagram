@@ -48,6 +48,7 @@
   let relayEntries: ContactRelay[] = [];
   let relayUrl = '';
   let busy = false;
+  let removingMember = '';
   let inviting = false;
   let error = '';
   let notice = '';
@@ -245,8 +246,13 @@
       throw new Error('You cannot remove yourself from this group.');
     if (!reviewedMemberKeys.includes(memberPublicKey))
       throw new Error('Refresh recovery and review the members before removing someone.');
-    // Use the membership snapshot paired with reviewedStateId.
-    await publishMembers(reviewedMemberKeys.filter((key) => key !== memberPublicKey));
+    removingMember = memberPublicKey;
+    try {
+      // Use the membership snapshot paired with reviewedStateId.
+      await publishMembers(reviewedMemberKeys.filter((key) => key !== memberPublicKey));
+    } finally {
+      removingMember = '';
+    }
   }
   async function replaceMaster(phrase: string) {
     await run(async () => {
@@ -330,6 +336,15 @@
       replacement = 'none';
     }}
   />
+  {#if busy || notice || error}
+    <div class="group-feedback">
+      {#if busy}<p role="status">
+          {removingMember ? 'Removing member and updating group keys…' : 'Saving…'}
+        </p>{/if}
+      {#if notice}<p role="status">{notice}</p>{/if}
+      {#if error}<p role="alert" class="error">{error}</p>{/if}
+    </div>
+  {/if}
   {#if !contact}<p>Loading group…</p>
   {:else if tab === 'Profile'}
     {#if owner}
@@ -423,7 +438,8 @@
                 class="outline danger-text"
                 data-testid="group-remove-member"
                 disabled={busy || imageUploading}
-                onclick={() => run(() => removeMember(member.public_key))}>Remove member</button
+                onclick={() => run(() => removeMember(member.public_key))}
+                >{removingMember === member.public_key ? 'Removing…' : 'Remove member'}</button
               >
             {/if}
           </div>
@@ -579,12 +595,18 @@
       </div>
     {:else}<p>No group invitations restored yet.</p>{/each}
   {/if}
-  {#if busy}<p role="status">Saving…</p>{/if}
-  {#if notice}<p role="status">{notice}</p>{/if}
-  {#if error}<p role="alert" class="error">{error}</p>{/if}
 </div>
 
 <style>
+  .group-feedback {
+    position: sticky;
+    top: 0;
+    z-index: 1;
+    display: flow-root;
+    background: var(--nc-panel-header-bg);
+    overflow-wrap: anywhere;
+  }
+
   .member-actions {
     display: flex;
     flex-wrap: wrap;

@@ -1,5 +1,6 @@
 // Behavioral scenarios ported from original Anagram; Svelte helpers, unlimited hydration.
 import { expect, test } from '@playwright/test';
+import { generateSecretKey, getPublicKey } from 'nostr-tools';
 import {
   acceptFirstRequest,
   addGroupMembersAndPublish,
@@ -194,5 +195,51 @@ test('removed group member stays blocked after hard reload and cannot deliver ne
     await expectNoUnexpectedBrowserErrors([owner, survivingMember, removedMember]);
   } finally {
     await disposeUsers(owner, survivingMember, removedMember);
+  }
+});
+
+test('removal errors and progress stay visible in a long member list', async ({ browser }) => {
+  const owner = await bootstrapUser(browser, TEST_ACCOUNTS.groupRemovalFeedbackOwner);
+  const members = Array.from({ length: 8 }, () => getPublicKey(generateSecretKey())).sort();
+  try {
+    const group = await createGroup(owner.page, { name: 'Removal feedback', about: '' });
+    await owner.page.evaluate(
+      async ({ group, members }) => {
+        const { useNostrStore } = await import('/src/stores/nostrStore.svelte.ts');
+        const nostr = useNostrStore();
+        await nostr.groupRecovery.update(group, [nostr.getLoggedInPublicKeyHex()!, ...members]);
+        // Exercise UI handling of a delayed recovery failure without external relays.
+        nostr.groupRecovery.update = async () => {
+          await new Promise((resolve) => setTimeout(resolve, 600));
+          throw new Error('Group recovery history is incomplete. Try the other group relays.');
+        };
+      },
+      { group, members },
+    );
+    await navigateToChat(owner.page, group);
+    await owner.page
+      .getByRole('button', { name: 'Removal feedback Private group', exact: true })
+      .click();
+    const details = owner.page.getByTestId('group-details');
+    await details.getByRole('tab', { name: 'Members', exact: true }).click();
+    const row = details.locator(`.member[data-public-key="${members.at(-1)}"]`);
+    await row.getByRole('button', { name: 'Remove member', exact: true }).click();
+    await expect(row.getByRole('button', { name: 'Removing…', exact: true })).toBeDisabled();
+    await expect(details.getByRole('status')).toBeInViewport();
+    await expect(details.getByRole('alert')).toHaveText(
+      'Group recovery history is incomplete. Try the other group relays.',
+    );
+    for (const viewport of [
+      { width: 1280, height: 720 },
+      { width: 390, height: 844 },
+    ]) {
+      await owner.page.setViewportSize(viewport);
+      await row.scrollIntoViewIfNeeded();
+      await expect(details.getByRole('alert')).toBeInViewport();
+      await expect(row.getByRole('button', { name: 'Remove member', exact: true })).toBeEnabled();
+    }
+    await expectNoUnexpectedBrowserErrors(owner);
+  } finally {
+    await disposeUsers(owner);
   }
 });

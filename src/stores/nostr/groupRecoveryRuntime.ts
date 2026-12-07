@@ -203,6 +203,35 @@ export function createGroupRecoveryRuntime(d: Dependencies) {
     await d.connect(relays(urls));
     check();
     const events = new Map<string, ClientEvent>();
+    const decoded = new Map<string, Promise<GroupRecoveryRecord>>();
+    function decodeRecords() {
+      return Promise.all(
+        [...events.values()].map((event) => {
+          let record = decoded.get(event.id);
+          if (!record) {
+            record = (async () => {
+              const content = await signer.decrypt(
+                new NostrUser({ pubkey: signer.pubkey }),
+                event.content,
+                'nip44',
+              );
+              check();
+              const state = normalizeRecoveryState(JSON.parse(content));
+              if (
+                event.tags.filter((t) => t[0] === 'd').length !== 1 ||
+                event.tags.find((t) => t[0] === 'd')?.[1] !==
+                  `${GROUP_RECOVERY_TAG}:${state.revision}`
+              ) {
+                throw new Error('Invalid signed group recovery record.');
+              }
+              return { id: event.id, state, event: event.rawEvent() };
+            })();
+            decoded.set(event.id, record);
+          }
+          return record;
+        }),
+      );
+    }
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
     let ready!: () => void;
@@ -260,7 +289,25 @@ export function createGroupRecoveryRuntime(d: Dependencies) {
       finished++;
       // Give other healthy replicas a short chance to contribute known conflicts.
       // Empty replies do not outrun a replica that actually holds this group.
-      if ((seen.size || allowEmpty) && timer === undefined) timer = setTimeout(ready, 300);
+      if ((seen.size || allowEmpty) && timer === undefined) {
+        timer = setTimeout(() => {
+          timer = undefined;
+          void decodeRecords()
+            .then((records) => {
+              if (controller.signal.aborted || records.length !== events.size) return;
+              const merged = new Map(observed.get(signer.pubkey));
+              for (const record of records) merged.set(record.id, record);
+              // A fast replica may retain only the newest update. Do not cancel
+              // slower reads until all observed records have their signed ancestors.
+              recoveryHeads([...merged.values()]);
+              ready();
+            })
+            .catch(() => {
+              // Keep waiting for other replicas. Final validation below still
+              // rejects missing ancestors or invalid records after reads finish.
+            });
+        }, 300);
+      }
     });
     await Promise.race([Promise.allSettled(reads), available]);
     if (timer !== undefined) clearTimeout(timer);
@@ -270,23 +317,7 @@ export function createGroupRecoveryRuntime(d: Dependencies) {
       throw new RecoveryUnavailableError(
         'No relay completed the group recovery check. Check your relay connections and try again.',
       );
-    const records: GroupRecoveryRecord[] = [];
-    for (const event of events.values()) {
-      const content = await signer.decrypt(
-        new NostrUser({ pubkey: signer.pubkey }),
-        event.content,
-        'nip44',
-      );
-      check();
-      const state = normalizeRecoveryState(JSON.parse(content));
-      if (
-        event.tags.filter((t) => t[0] === 'd').length !== 1 ||
-        event.tags.find((t) => t[0] === 'd')?.[1] !== `${GROUP_RECOVERY_TAG}:${state.revision}`
-      ) {
-        throw new Error('Invalid signed group recovery record.');
-      }
-      records.push({ id: event.id, state, event: event.rawEvent() });
-    }
+    const records = await decodeRecords();
     const contact = await contactsService.getContactByPublicKey(signer.pubkey);
     check();
     // Merge after the asynchronous contact read: another operation may have

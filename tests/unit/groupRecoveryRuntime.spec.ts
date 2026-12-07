@@ -24,6 +24,7 @@ function fixture() {
   const storedOn = new Map<string, Set<string>>();
   const unavailable = new Set<string>();
   const stalled = new Set<string>();
+  const delayed = new Map<string, number>();
   const stopped = vi.fn();
   const rejectWrites = new Set<string>();
   const unretained = new Set<string>();
@@ -53,8 +54,8 @@ function fixture() {
         listeners[name] = callback;
       },
       stop: stopped,
-      start: () =>
-        queueMicrotask(() => {
+      start: () => {
+        const respond = () => {
           if (stalled.has(options.relayUrls[0])) return;
           if (unavailable.has(options.relayUrls[0])) {
             listeners.closed?.();
@@ -74,7 +75,11 @@ function fixture() {
             .slice(0, filter.limit))
             listeners.event?.(event);
           listeners.eose?.();
-        }),
+        };
+        const delay = delayed.get(options.relayUrls[0]);
+        if (delay) setTimeout(respond, delay);
+        else queueMicrotask(respond);
+      },
     } as any;
   });
   vi.spyOn(contactsService, 'getContactByPublicKey').mockImplementation(async () => contact);
@@ -115,6 +120,8 @@ function fixture() {
     events,
     unavailable,
     stalled,
+    delayed,
+    storedOn,
     stopped,
     rejectWrites,
     unretained,
@@ -378,6 +385,39 @@ describe('group recovery journal', () => {
       expect(repaired.heads[0].id).toBe(next.recovery_state_id);
     },
   );
+
+  it('waits for a slower complete replica when the first reply is missing a parent', async () => {
+    const f = fixture();
+    const urls = ['wss://relay.example/', 'wss://second.example/'];
+    const group = await f.runtime.create(phrase, 'Group', '', urls);
+    const member = NostrPrivateKeySigner.generate().pubkey;
+    const added = await f.runtime.update(group.group_pubkey, [f.owner.pubkey, member]);
+    // After restarting, only relay reads can supply the signed ancestors.
+    f.storedOn.set(urls[0], new Set([added.recovery_state_id!]));
+    f.delayed.set(urls[1], 600);
+    const reloaded = createGroupRecoveryRuntime(f.dependencies);
+    const removed = await reloaded.update(group.group_pubkey, [f.owner.pubkey]);
+    expect(removed.epoch_number).toBe(1);
+    expect(removed.recovery_state!.members).toEqual([f.owner.pubkey]);
+    expect(removed.epoch_privkey).not.toBe(added.epoch_privkey);
+  });
+
+  it('does not change membership when all replicas are missing a signed parent', async () => {
+    const f = fixture();
+    const urls = ['wss://relay.example/', 'wss://second.example/'];
+    const group = await f.runtime.create(phrase, 'Group', '', urls);
+    const member = NostrPrivateKeySigner.generate().pubkey;
+    const added = await f.runtime.update(group.group_pubkey, [f.owner.pubkey, member]);
+    for (const url of urls) f.storedOn.set(url, new Set([added.recovery_state_id!]));
+    f.publish.mockClear();
+    f.persistEpoch.mockClear();
+    const reloaded = createGroupRecoveryRuntime(f.dependencies);
+    await expect(reloaded.update(group.group_pubkey, [f.owner.pubkey])).rejects.toThrow(
+      'Group recovery history is incomplete',
+    );
+    expect(f.publish).not.toHaveBeenCalled();
+    expect(f.persistEpoch).not.toHaveBeenCalled();
+  });
 
   it('ordinary sending checks local keys without requiring a recovery relay read', async () => {
     const f = fixture();

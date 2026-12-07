@@ -30,6 +30,11 @@ export function relayStatusRetryAt(
   return Number.isFinite(updated) ? updated + BAN_RETRY_MS : 0;
 }
 
+/** Shared refusal/cooldown gate for persisted message and epoch-ticket deliveries. */
+export function relayStatusAllowsRetry(status: MessageRelayStatus): boolean {
+  return relayFailureKind(status.detail) !== 'terminal' && relayStatusRetryAt(status) <= Date.now();
+}
+
 /** One instance per relay, shared by the account and its epoch clients.
  * Reconnects retain it; existing query/outbox owners decide what is still wanted. */
 export class RelayTrafficPolicy {

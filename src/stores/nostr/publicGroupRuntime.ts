@@ -716,22 +716,38 @@ export function createPublicGroupRuntime(deps: Dependencies) {
           continue;
         }
         if (cachedRoom.successor) break;
-        const cached = await db.page(cachedRoom.address, undefined, ROOM_PAGE);
-        if (token !== view || owner !== account) return;
+        if (owner !== deps.account()) return;
         cachedView = {
           room: cachedRoom,
           ancestors: cachedAncestors,
-          messages: await hydrate(
-            cachedRoom.address,
-            cached.filter((e) => validRoomMessage(e, cachedRoom.address)),
-            db,
-          ),
+          messages: get(state).messages,
         };
-        if (token !== view || owner !== account || owner !== deps.account()) return;
         // The signed, joined cache is sufficient for posting while policy
         // refreshes. New rooms still wait for discovery; refresh failures and
         // newer live policies retain their existing posting safeguards.
         state.update((s) => ({ ...s, ...cachedView, stale: false }));
+        // Expose the verified composer before local history yields. Sending can
+        // proceed while the bounded window hydrates; retain any outgoing rows.
+        const revision = windowRevision;
+        const previousMessages = new Map(cachedView.messages.map((event) => [event.id, event]));
+        const cached = await db.page(cachedRoom.address, undefined, ROOM_PAGE);
+        if (token !== view || owner !== account || owner !== deps.account()) return;
+        const hydrated = await hydrate(
+          cachedRoom.address,
+          cached.filter((e) => validRoomMessage(e, cachedRoom.address)),
+          db,
+        );
+        if (token !== view || owner !== account || owner !== deps.account()) return;
+        if (revision === windowRevision)
+          state.update((s) => ({
+            ...s,
+            messages: publicMessageRoots([
+              ...hydrated,
+              ...s.messages.filter((event) => previousMessages.get(event.id) !== event),
+            ])
+              .sort((a, b) => a.created_at - b.created_at || a.id!.localeCompare(b.id!))
+              .slice(-ROOM_WINDOW),
+          }));
         // Live messages hydrate even while a replica's policy lookup is pending.
         const urls = await relayUrls(cachedRoom.relays);
         if (token !== view || owner !== account) return;

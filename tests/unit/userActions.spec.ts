@@ -48,6 +48,7 @@ const ndkMocks = vi.hoisted(() => {
 const serviceMocks = vi.hoisted(() => ({
   chatDataService: {
     getMessageById: vi.fn(),
+    getChatByPublicKey: vi.fn(),
     init: vi.fn(),
   },
   contactsService: {
@@ -99,6 +100,10 @@ function makeRelayStatus(overrides: Partial<MessageRelayStatus> = {}): MessageRe
 
 function createDeps() {
   const deps = {
+    groupRecovery: {
+      exclusive: vi.fn(async (_group: string, action: () => Promise<unknown>) => action()),
+      assertCanSend: vi.fn().mockResolvedValue(undefined),
+    },
     appendRelayStatusesToGroupMemberTicketEvent: vi.fn().mockResolvedValue(undefined),
     prepareOutgoingPrivateMessage: vi.fn(async () => {}),
     appendRelayStatusesToMessageEvent: vi.fn().mockResolvedValue(undefined),
@@ -178,7 +183,14 @@ function createDeps() {
       tags: [],
     })),
     ensureGroupIdentitySecretEpochState: vi.fn().mockResolvedValue({
-      secret: { group_privkey: 'group-private-key' },
+      secret: {
+        version: 2,
+        group_pubkey: ndkMocks.groupPubkey,
+        group_privkey: 'group-private-key',
+        epoch_number: 2,
+        epoch_privkey: 'epoch-private-key',
+        recovery_state: { members: ['b'.repeat(64)] },
+      },
     }),
     ensureRelayConnections: vi.fn().mockResolvedValue(undefined),
     getLoggedInPublicKeyHex: vi.fn(() => 'f'.repeat(64)),
@@ -187,6 +199,11 @@ function createDeps() {
     }),
     giftWrapSignedEvent: vi.fn().mockResolvedValue({
       kind: NostrKind.GiftWrap,
+      toNostrEvent: async () => ({
+        kind: NostrKind.GiftWrap,
+        id: 'saved-ticket-wrap',
+        sig: 'signature',
+      }),
     }),
     ndk: {} as never,
     normalizeEventId: vi.fn((value: unknown) =>
@@ -234,11 +251,19 @@ describe('userActions runtime', () => {
     vi.clearAllMocks();
     serviceMocks.chatDataService.init.mockResolvedValue(undefined);
     serviceMocks.chatDataService.getMessageById.mockResolvedValue(null);
+    serviceMocks.chatDataService.getChatByPublicKey.mockResolvedValue({
+      meta: {
+        group_conflicting_epoch: -1,
+        group_member_ticket_deliveries: [
+          { member_public_key: 'b'.repeat(64), epoch_number: 2, event_id: 'epoch-ticket' },
+        ],
+      },
+    });
     serviceMocks.contactsService.init.mockResolvedValue(undefined);
     serviceMocks.contactsService.getContactByPublicKey.mockResolvedValue(null);
     serviceMocks.nostrEventDataService.init.mockResolvedValue(undefined);
     serviceMocks.nostrEventDataService.getEventById.mockResolvedValue(null);
-    serviceMocks.nostrEventDataService.upsertEvent.mockResolvedValue(undefined);
+    serviceMocks.nostrEventDataService.upsertEvent.mockImplementation(async (record) => record);
     ndkMocks.fromNip05.mockReset();
     ndkMocks.giftWrap.mockReset();
   });
@@ -500,8 +525,12 @@ describe('userActions runtime', () => {
 
     serviceMocks.nostrEventDataService.getEventById.mockResolvedValue({
       direction: 'out',
+      relay_statuses: [
+        makeRelayStatus({ relay_url: 'wss://group.example', status: 'failed', detail: 'offline' }),
+      ],
       event: {
         id: 'epoch-ticket',
+        content: 'epoch-private-key',
         kind: 1014,
         created_at: 1700000000,
         pubkey: ndkMocks.groupPubkey,
@@ -543,8 +572,12 @@ describe('userActions runtime', () => {
 
     serviceMocks.nostrEventDataService.getEventById.mockResolvedValue({
       direction: 'out',
+      relay_statuses: [
+        makeRelayStatus({ relay_url: 'wss://group.example', status: 'failed', detail: 'offline' }),
+      ],
       event: {
         id: 'epoch-ticket',
+        content: 'epoch-private-key',
         kind: 1014,
         created_at: 1700000000,
         pubkey: ndkMocks.groupPubkey,
@@ -611,4 +644,171 @@ describe('userActions runtime', () => {
     );
     expect(deps.giftWrapSignedEvent).toHaveBeenCalled();
   });
+  function ticketRetryFixture() {
+    const deps = createDeps();
+    deps.readFirstTagValue.mockReturnValue('b'.repeat(64));
+    const record = {
+      direction: 'out',
+      event: {
+        id: 'epoch-ticket',
+        content: 'epoch-private-key',
+        kind: 1014,
+        created_at: 1700000000,
+        pubkey: ndkMocks.groupPubkey,
+        tags: [
+          ['p', 'b'.repeat(64)],
+          ['epoch', '2'],
+        ],
+      },
+      relay_statuses: [
+        makeRelayStatus({ relay_url: 'wss://group.example', status: 'failed', detail: 'offline' }),
+      ],
+      gift_wraps: { recipient: { kind: 1059, id: 'saved-wrap', sig: 'signed-wrap' } },
+    };
+    serviceMocks.nostrEventDataService.getEventById.mockResolvedValue(record);
+    serviceMocks.contactsService.getContactByPublicKey.mockResolvedValue({
+      type: 'group',
+      public_key: ndkMocks.groupPubkey,
+      meta: { owner_public_key: 'f'.repeat(64) },
+    });
+    return { deps, record, actions: createUserActions(deps) };
+  }
+
+  it.each([
+    'blocked: no thanks',
+    'restricted: membership required',
+    'invalid: rejected',
+    'relay-rejected: no thanks',
+    'banned: refused',
+  ])('never retries an explicit ticket refusal: %s', async (detail) => {
+    const { deps, record, actions } = ticketRetryFixture();
+    record.relay_statuses[0].detail = detail;
+    for (const trigger of ['manual', 'outbox:periodic-sweep'])
+      await expect(
+        actions.retryGroupEpochTicketRelay('epoch-ticket', 'wss://group.example', { trigger }),
+      ).rejects.toThrow(detail);
+    expect(deps.ensureRelayConnections).not.toHaveBeenCalled();
+    expect(deps.publishEventWithRelayStatuses).not.toHaveBeenCalled();
+    expect(deps.appendRelayStatusesToGroupMemberTicketEvent).not.toHaveBeenCalled();
+  });
+
+  it('retains a relay retry deadline and does not clear it with a pending/failed overwrite', async () => {
+    const { deps, record, actions } = ticketRetryFixture();
+    const refusal = makeRelayStatus({
+      relay_url: 'wss://group.example',
+      status: 'failed',
+      detail: 'rate-limited: wait',
+      retry_after: new Date(Date.now() + 120000).toISOString(),
+    });
+    deps.publishEventWithRelayStatuses.mockResolvedValue({
+      relayStatuses: [refusal],
+      error: new Error('publish failed'),
+    });
+    await expect(
+      actions.retryGroupEpochTicketRelay('epoch-ticket', 'wss://group.example', {
+        trigger: 'outbox:startup',
+      }),
+    ).rejects.toThrow('rate-limited');
+    expect(deps.ensureRelayConnections).toHaveBeenCalledWith(['wss://group.example'], {
+      force: false,
+    });
+    expect(deps.appendRelayStatusesToGroupMemberTicketEvent).toHaveBeenCalledTimes(2);
+    expect(deps.appendRelayStatusesToGroupMemberTicketEvent.mock.calls[1][3]).toEqual([refusal]);
+    record.relay_statuses = [refusal];
+    deps.appendRelayStatusesToGroupMemberTicketEvent.mockClear();
+    await expect(
+      actions.retryGroupEpochTicketRelay('epoch-ticket', 'wss://group.example'),
+    ).rejects.toThrow('rate-limited');
+    expect(deps.appendRelayStatusesToGroupMemberTicketEvent).not.toHaveBeenCalled();
+    expect(deps.publishEventWithRelayStatuses).toHaveBeenCalledTimes(1);
+  });
+
+  it('joins overlapping retries and republishes the same saved envelope after a missing acknowledgement', async () => {
+    const { deps, actions } = ticketRetryFixture();
+    await Promise.all([
+      actions.retryGroupEpochTicketRelay('epoch-ticket', 'wss://group.example'),
+      actions.retryGroupEpochTicketRelay('epoch-ticket', 'wss://group.example', {
+        trigger: 'outbox:startup',
+      }),
+    ]);
+    expect(deps.publishEventWithRelayStatuses).toHaveBeenCalledTimes(1);
+    await actions.retryGroupEpochTicketRelay('epoch-ticket', 'wss://group.example');
+    expect(
+      deps.publishEventWithRelayStatuses.mock.calls.map(([event]) => (event as any).id),
+    ).toEqual(['saved-wrap', 'saved-wrap']);
+    expect(deps.giftWrapSignedEvent).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    'old epoch',
+    'removed member',
+    'conflicting key',
+    'superseded ticket',
+    'known conflict',
+    'conflicting epoch',
+  ])('does not replay a %s', async (scenario) => {
+    const { deps, record, actions } = ticketRetryFixture();
+    if (scenario === 'old epoch') deps.readEpochNumberTag.mockReturnValue(1);
+    if (scenario === 'removed member') deps.readFirstTagValue.mockReturnValue('c'.repeat(64));
+    if (scenario === 'conflicting key') record.event.content = 'different-key';
+    if (scenario === 'superseded ticket') record.event.id = 'older-ticket';
+    if (scenario === 'conflicting epoch')
+      serviceMocks.chatDataService.getChatByPublicKey.mockResolvedValue({
+        meta: { group_conflicting_epoch: 2 },
+      });
+    if (scenario === 'known conflict')
+      deps.groupRecovery.assertCanSend.mockRejectedValue(new Error('conflict'));
+    expect(await actions.canRetryGroupEpochTicket(record.event)).toBe(false);
+    await expect(
+      actions.retryGroupEpochTicketRelay('epoch-ticket', 'wss://group.example'),
+    ).rejects.toThrow();
+    expect(deps.publishEventWithRelayStatuses).not.toHaveBeenCalled();
+    expect(deps.ensureRelayConnections).not.toHaveBeenCalled();
+  });
+
+  it('skips an accepted relay and cancels a retry if the account changes during connection', async () => {
+    const { deps, record, actions } = ticketRetryFixture();
+    record.relay_statuses[0].status = 'published';
+    await actions.retryGroupEpochTicketRelay('epoch-ticket', 'wss://group.example');
+    expect(deps.ensureRelayConnections).not.toHaveBeenCalled();
+    record.relay_statuses[0].status = 'failed';
+    deps.ensureRelayConnections.mockImplementation(async () => {
+      deps.getLoggedInPublicKeyHex.mockReturnValue('e'.repeat(64));
+    });
+    await expect(
+      actions.retryGroupEpochTicketRelay('epoch-ticket', 'wss://group.example'),
+    ).rejects.toThrow('account changed');
+    expect(deps.publishEventWithRelayStatuses).not.toHaveBeenCalled();
+    expect(deps.appendRelayStatusesToGroupMemberTicketEvent).toHaveBeenCalledTimes(1);
+  });
+
+  it('rechecks current membership after waiting for a connection', async () => {
+    const { deps, actions } = ticketRetryFixture();
+    deps.ensureRelayConnections.mockImplementation(async () => {
+      deps.readFirstTagValue.mockReturnValue('c'.repeat(64));
+    });
+    await expect(
+      actions.retryGroupEpochTicketRelay('epoch-ticket', 'wss://group.example'),
+    ).rejects.toThrow('no longer current');
+    expect(deps.publishEventWithRelayStatuses).not.toHaveBeenCalled();
+  });
+  it.each(['published', 'refused'])(
+    'rechecks delivery status after waiting for another tab: %s',
+    async (outcome) => {
+      const { deps, record, actions } = ticketRetryFixture();
+      deps.groupRecovery.exclusive.mockImplementation(async (_group, action) => {
+        record.relay_statuses[0] = makeRelayStatus({
+          relay_url: 'wss://group.example',
+          status: outcome === 'published' ? 'published' : 'failed',
+          detail: 'blocked: no thanks',
+        });
+        return action();
+      });
+      const retry = actions.retryGroupEpochTicketRelay('epoch-ticket', 'wss://group.example');
+      if (outcome === 'refused') await expect(retry).rejects.toThrow('blocked:');
+      else await retry;
+      expect(deps.publishEventWithRelayStatuses).not.toHaveBeenCalled();
+      expect(deps.appendRelayStatusesToGroupMemberTicketEvent).not.toHaveBeenCalled();
+    },
+  );
 });

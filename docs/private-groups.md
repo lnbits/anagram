@@ -7,6 +7,7 @@ Private groups use Nostr NIP-171 (currently in draft) over NIP-17, NIP-44 and NI
 - Owner has a master-key created by the owner from which epoch keys are derived.
 - New epochs can be triggered by the owner and automatically happen on a user removal.
 - The group signs a `kind:1014` ticket for each member: one `p` member tag, one `epoch` tag and the epoch private key as content. Tickets travel inside NIP-59 gift wraps.
+- Failed current-epoch ticket deliveries use the existing message outbox and shared relay traffic policy: cooldowns, relay retry deadlines, terminal-refusal filtering and a shared six-target budget per pass. Retries reuse the persisted encrypted event, skip accepted relays and superseded tickets, and check current local membership without extra relay discovery. Explicit refusals are not retried; transient failures can retry while the owner is signed in. Opening a private group queues its recorded latest-epoch tickets in the background through the same outbox, without waiting before posting or scanning message history.
 - Use the highest valid epoch. 
 - Conflicting keys for the same epoch prevent sending until an owner resolves them.
 - Owners can restore groups using the master-key.

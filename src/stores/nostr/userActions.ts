@@ -1,4 +1,9 @@
-import { relayStatusRetryAt } from '#src/stores/nostr/relayTrafficPolicy.ts';
+import type { createGroupRecoveryRuntime } from '#src/stores/nostr/groupRecoveryRuntime.ts';
+import type { GroupIdentitySecretContent } from '#src/stores/nostr/types.ts';
+import {
+  relayStatusRetryAt,
+  relayStatusAllowsRetry,
+} from '#src/stores/nostr/relayTrafficPolicy.ts';
 import NostrClient, {
   giftWrap,
   isValidNip05,
@@ -28,9 +33,10 @@ import type {
   SendDirectMessageOptions,
   SendDirectMessageReactionOptions,
 } from '#src/stores/nostr/types.ts';
-import type { MessageRelayStatus } from '#src/types/chat.ts';
+import type { ChatMetadata, MessageRelayStatus } from '#src/types/chat.ts';
 
 interface UserActionsDeps {
+  groupRecovery: Pick<ReturnType<typeof createGroupRecoveryRuntime>, 'exclusive' | 'assertCanSend'>;
   prepareOutgoingPrivateMessage: (
     rumor: ClientEvent,
     recipient: string,
@@ -95,7 +101,7 @@ interface UserActionsDeps {
   ensureGroupIdentitySecretEpochState: (
     groupContact: Awaited<ReturnType<typeof contactsService.getContactByPublicKey>>,
     seedRelayUrls?: string[],
-  ) => Promise<{ secret: { group_privkey: string } }>;
+  ) => Promise<{ secret: GroupIdentitySecretContent }>;
   ensureRelayConnections: (relayUrls: string[], options?: { force?: boolean }) => Promise<void>;
   getLoggedInPublicKeyHex: () => string | null;
   getOrCreateSigner: () => Promise<NostrSigner & { pubkey: string }>;
@@ -145,6 +151,7 @@ interface RetryDirectMessageRelayOptions {
 }
 
 export function createUserActions({
+  groupRecovery,
   appendRelayStatusesToGroupMemberTicketEvent,
   prepareOutgoingPrivateMessage,
   appendRelayStatusesToMessageEvent,
@@ -597,136 +604,201 @@ export function createUserActions({
     return retryPromise;
   }
 
-  async function retryGroupEpochTicketRelay(eventId: string, relayUrl: string): Promise<void> {
+  const pendingGroupTicketRetries = new Map<string, Promise<void>>();
+
+  async function currentGroupTicketSecret(
+    event: NostrEvent,
+  ): Promise<GroupIdentitySecretContent | null> {
+    const account = getLoggedInPublicKeyHex();
+    const group = event.pubkey;
+    const member = readFirstTagValue(event.tags, 'p');
+    const contact = await contactsService.getContactByPublicKey(group);
+    if (!account || contact?.type !== 'group' || contact.meta.owner_public_key !== account)
+      throw new Error('Only the owner can retry group epoch ticket delivery.');
+    if (contact.meta.group_recovery_conflicts?.length) return null;
+    const { secret } = await ensureGroupIdentitySecretEpochState(contact, []);
+    if (
+      event.kind !== 1014 ||
+      readEpochNumberTag(event.tags) !== secret.epoch_number ||
+      event.content !== secret.epoch_privkey ||
+      !member ||
+      !secret.recovery_state?.members.includes(member)
+    )
+      return null;
+    const chat = await chatDataService.getChatByPublicKey(group);
+    const meta = (chat?.meta ?? {}) as ChatMetadata;
+    const latest = meta.group_member_ticket_deliveries?.find(
+      (delivery) =>
+        delivery.member_public_key === member && delivery.epoch_number === secret.epoch_number,
+    );
+    if (latest?.event_id !== event.id || Number(meta.group_conflicting_epoch ?? -1) >= 0)
+      return null;
+    const epochPublicKey = new NostrPrivateKeySigner(secret.epoch_privkey!, ndk).pubkey;
+    if (meta.current_epoch_public_key && meta.current_epoch_public_key !== epochPublicKey)
+      return null;
+    // Local verified state only: retrying an already-issued ticket adds no discovery queries.
+    await groupRecovery.assertCanSend(group, epochPublicKey);
+    if (getLoggedInPublicKeyHex() !== account) throw new Error('The active account changed.');
+    return secret;
+  }
+
+  async function canRetryGroupEpochTicket(event: NostrEvent): Promise<boolean> {
+    try {
+      return Boolean(await currentGroupTicketSecret(event));
+    } catch {
+      return false;
+    }
+  }
+
+  async function retryGroupEpochTicketRelay(
+    eventId: string,
+    relayUrl: string,
+    options: RetryDirectMessageRelayOptions = {},
+  ): Promise<void> {
     const normalizedEventId = normalizeEventId(eventId);
     const normalizedRelayUrl = normalizeRelayStatusUrl(relayUrl);
-    if (!normalizedEventId || !normalizedRelayUrl) {
+    const account = getLoggedInPublicKeyHex();
+    if (!normalizedEventId || !normalizedRelayUrl || !account)
       throw new Error('Invalid group ticket relay retry input.');
-    }
-
-    await Promise.all([
-      contactsService.init(),
-      chatDataService.init(),
-      nostrEventDataService.init(),
-    ]);
-
-    const storedEvent = await nostrEventDataService.getEventById(normalizedEventId);
-    if (!storedEvent || storedEvent.direction !== 'out') {
-      throw new Error('No outbound group ticket event found for retry.');
-    }
-
-    const signedEpochTicketEvent = createStoredSignedEvent(storedEvent.event);
-    if (!signedEpochTicketEvent || signedEpochTicketEvent.kind !== 1014) {
-      throw new Error('Failed to rebuild the group epoch ticket for retry.');
-    }
-
-    const groupPublicKey = inputSanitizerService.normalizeHexKey(storedEvent.event.pubkey);
-    const memberPublicKey = inputSanitizerService.normalizeHexKey(
-      readFirstTagValue(storedEvent.event.tags, 'p') ?? '',
-    );
-    const epochNumber = readEpochNumberTag(storedEvent.event.tags);
-    const createdAt = toIsoTimestampFromUnix(storedEvent.event.created_at);
-    if (!groupPublicKey || !memberPublicKey || epochNumber === null || !createdAt) {
-      throw new Error('Stored group epoch ticket is missing retry metadata.');
-    }
-
-    const groupContact = await contactsService.getContactByPublicKey(groupPublicKey);
-    if (!groupContact || groupContact.type !== 'group') {
-      throw new Error('Group contact not found for retry.');
-    }
-
-    const loggedInPubkeyHex = getLoggedInPublicKeyHex();
-    const normalizedOwnerPublicKey = inputSanitizerService.normalizeHexKey(
-      groupContact.meta.owner_public_key ?? '',
-    );
-    if (
-      !loggedInPubkeyHex ||
-      !normalizedOwnerPublicKey ||
-      normalizedOwnerPublicKey !== loggedInPubkeyHex
-    ) {
-      throw new Error('Only the owner can retry group epoch ticket delivery.');
-    }
-
-    const { secret } = await ensureGroupIdentitySecretEpochState(groupContact, []);
-    const groupSigner = new NostrPrivateKeySigner(secret.group_privkey, ndk);
-    const signerUser = await groupSigner.user();
-    if (inputSanitizerService.normalizeHexKey(signerUser.pubkey) !== groupPublicKey) {
-      throw new Error('Decrypted group private key does not match the group public key.');
-    }
-
-    await appendRelayStatusesToGroupMemberTicketEvent(
-      groupPublicKey,
-      memberPublicKey,
-      epochNumber,
-      buildPendingOutboundRelayStatuses([normalizedRelayUrl], 'recipient'),
-      {
-        event: storedEvent.event,
-        direction: 'out',
-        eventId: normalizedEventId,
-        createdAt,
-      },
-    );
-
-    try {
-      await ensureRelayConnections([normalizedRelayUrl], { force: true });
-      const recipient = new NostrUser({ pubkey: memberPublicKey });
-      const giftWrapEvent = await giftWrapSignedEvent(
-        signedEpochTicketEvent,
-        recipient,
-        groupSigner,
+    const key = `${account}:${normalizedEventId}:${normalizedRelayUrl}`;
+    const existing = pendingGroupTicketRetries.get(key);
+    if (existing) return existing;
+    const check = () => {
+      if (getLoggedInPublicKeyHex() !== account) throw new Error('The active account changed.');
+    };
+    const operation = (async () => {
+      await Promise.all([
+        contactsService.init(),
+        chatDataService.init(),
+        nostrEventDataService.init(),
+      ]);
+      check();
+      const storedEvent = await nostrEventDataService.getEventById(normalizedEventId);
+      if (!storedEvent || storedEvent.direction !== 'out')
+        throw new Error('No outbound group ticket event found for retry.');
+      check();
+      const previousStatus = storedEvent.relay_statuses?.find(
+        (status) =>
+          status.relay_url === normalizedRelayUrl &&
+          status.scope === 'recipient' &&
+          status.direction === 'outbound',
       );
-      const publishResult = await publishEventWithRelayStatuses(
-        giftWrapEvent as { kind: number },
-        [normalizedRelayUrl],
-        'recipient',
-      );
-
-      await appendRelayStatusesToGroupMemberTicketEvent(
-        groupPublicKey,
-        memberPublicKey,
-        epochNumber,
-        publishResult.relayStatuses,
-        {
-          event: storedEvent.event,
-          direction: 'out',
-          eventId: normalizedEventId,
-          createdAt,
-        },
-      );
-
-      if (publishResult.error) {
-        const failedRelayStatus = publishResult.relayStatuses.find(
-          (relayStatus) =>
-            relayStatus.relay_url === normalizedRelayUrl && relayStatus.status === 'failed',
-        );
-        const detail = failedRelayStatus?.detail?.trim();
-        if (detail) {
-          throw new Error(detail);
-        }
-
-        throw publishResult.error;
+      if (!previousStatus) throw new Error('No recorded ticket delivery to this relay.');
+      if (previousStatus.status === 'published') return;
+      if (!relayStatusAllowsRetry(previousStatus))
+        throw new Error(previousStatus.detail || 'Relay delivery is paused or refused.');
+      const signedEpochTicketEvent = createStoredSignedEvent(storedEvent.event);
+      if (!signedEpochTicketEvent || signedEpochTicketEvent.kind !== 1014) {
+        throw new Error('Failed to rebuild the group epoch ticket for retry.');
       }
-    } catch (error) {
-      const retryFailureDetail =
-        error instanceof Error && error.message.trim()
-          ? error.message.trim()
-          : 'Failed to publish epoch ticket.';
 
-      await appendRelayStatusesToGroupMemberTicketEvent(
-        groupPublicKey,
-        memberPublicKey,
-        epochNumber,
-        buildFailedOutboundRelayStatuses([normalizedRelayUrl], 'recipient', retryFailureDetail),
-        {
+      const groupPublicKey = inputSanitizerService.normalizeHexKey(storedEvent.event.pubkey);
+      const memberPublicKey = inputSanitizerService.normalizeHexKey(
+        readFirstTagValue(storedEvent.event.tags, 'p') ?? '',
+      );
+      const epochNumber = readEpochNumberTag(storedEvent.event.tags);
+      const createdAt = toIsoTimestampFromUnix(storedEvent.event.created_at);
+      if (!groupPublicKey || !memberPublicKey || epochNumber === null || !createdAt) {
+        throw new Error('Stored group epoch ticket is missing retry metadata.');
+      }
+
+      return groupRecovery.exclusive(groupPublicKey, async () => {
+        check();
+        // Another tab may have delivered or received a refusal while we waited for its lock.
+        const latest = await nostrEventDataService.getEventById(normalizedEventId);
+        check();
+        const status = latest?.relay_statuses.find(
+          (entry) =>
+            entry.relay_url === normalizedRelayUrl &&
+            entry.scope === 'recipient' &&
+            entry.direction === 'outbound',
+        );
+        if (!status) throw new Error('No recorded ticket delivery to this relay.');
+        if (status.status === 'published') return;
+        if (!relayStatusAllowsRetry(status))
+          throw new Error(status.detail || 'Relay delivery is paused or refused.');
+        const secret = await currentGroupTicketSecret(storedEvent.event);
+        if (!secret)
+          throw new Error('This invitation is no longer current. Refresh group members.');
+        check();
+        const groupSigner = new NostrPrivateKeySigner(secret.group_privkey, ndk);
+        if (groupSigner.pubkey !== groupPublicKey)
+          throw new Error('Decrypted group private key does not match the group public key.');
+        const metadata = {
           event: storedEvent.event,
-          direction: 'out',
+          direction: 'out' as const,
           eventId: normalizedEventId,
           createdAt,
-        },
-      );
-
-      throw error;
-    }
+        };
+        await appendRelayStatusesToGroupMemberTicketEvent(
+          groupPublicKey,
+          memberPublicKey,
+          epochNumber,
+          buildPendingOutboundRelayStatuses([normalizedRelayUrl], 'recipient'),
+          metadata,
+        );
+        let finalized = false;
+        try {
+          check();
+          await ensureRelayConnections([normalizedRelayUrl], {
+            force: !options.trigger || options.trigger === 'manual',
+          });
+          check();
+          const giftWrapEvent = new ClientEvent(
+            ndk,
+            await getOrCreateOutboundGiftWrap(storedEvent.event, 'recipient', () =>
+              giftWrapSignedEvent(
+                signedEpochTicketEvent,
+                new NostrUser({ pubkey: memberPublicKey }),
+                groupSigner,
+              ),
+            ),
+          );
+          check();
+          // Recheck after async connection/encryption work, before putting keys on the wire.
+          if (!(await currentGroupTicketSecret(storedEvent.event)))
+            throw new Error('This invitation is no longer current. Refresh group members.');
+          check();
+          const result = await publishEventWithRelayStatuses(
+            giftWrapEvent,
+            [normalizedRelayUrl],
+            'recipient',
+          );
+          check();
+          await appendRelayStatusesToGroupMemberTicketEvent(
+            groupPublicKey,
+            memberPublicKey,
+            epochNumber,
+            result.relayStatuses,
+            metadata,
+          );
+          finalized = true;
+          if (result.error)
+            throw new Error(
+              result.relayStatuses.find((status) => status.status === 'failed')?.detail ||
+                result.error.message,
+            );
+        } catch (error) {
+          check();
+          // Do not overwrite the relay's persisted retry_after deadline or refusal.
+          if (!finalized)
+            await appendRelayStatusesToGroupMemberTicketEvent(
+              groupPublicKey,
+              memberPublicKey,
+              epochNumber,
+              buildFailedOutboundRelayStatuses(
+                [normalizedRelayUrl],
+                'recipient',
+                error instanceof Error ? error.message : 'Failed to publish epoch ticket.',
+              ),
+              metadata,
+            );
+          throw error;
+        }
+      });
+    })().finally(() => pendingGroupTicketRetries.delete(key));
+    pendingGroupTicketRetries.set(key, operation);
+    return operation;
   }
 
   return {
@@ -734,6 +806,7 @@ export function createUserActions({
     resolveIdentifier,
     retryDirectMessageRelay,
     retryGroupEpochTicketRelay,
+    canRetryGroupEpochTicket,
     savePrivateKey,
     savePrivateKeyFromNsec,
     sendDirectMessage,

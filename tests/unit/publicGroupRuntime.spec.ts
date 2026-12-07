@@ -16,7 +16,7 @@ import NostrClient, {
   type NostrSubscription,
 } from '#src/lib/nostr/client.ts';
 import { STARTER_PUBLIC_GROUP } from '#src/constants/starterPublicGroup.ts';
-import { PublicGroupData } from '#src/services/publicGroupData.ts';
+import { PublicGroupData, type PublicGroupMessage } from '#src/services/publicGroupData.ts';
 import { createPublicGroupRuntime } from '#src/stores/nostr/publicGroupRuntime.ts';
 import { onLiveThreadMessage } from '#src/lib/state/threadActivity.ts';
 import { parsePublicRoom, roomTags, encodeRoomLink } from '#src/stores/nostr/publicGroups.ts';
@@ -376,6 +376,81 @@ it('posts with verified cached policy and hydrates messages before refresh reach
   expect(get(runtime.state).error).toBe('');
   await runtime.send('Now verified');
 });
+
+it.each(['page', 'actionsFor'] as const)(
+  'posts before cached %s finishes without losing sent messages',
+  async (method) => {
+    const key = generateSecretKey();
+    const definition = room(key, 'slow-local-history');
+    const { runtime } = setup([definition], key);
+    const link = encodeRoomLink(parsePublicRoom(definition));
+    await runtime.open(link);
+    await runtime.send('Saved before reopening');
+    const savedMessage = get(runtime.state).messages.find(
+      (e) => e.content === 'Saved before reopening',
+    )!;
+    runtime.stopView();
+    // Another view can persist activity before this cached thread is reopened.
+    const reaction = finalizeEvent(
+      {
+        kind: 7,
+        created_at: Math.floor(Date.now() / 1000),
+        content: '👍',
+        tags: [
+          ['h', parsePublicRoom(definition).address],
+          ['e', savedMessage.id!],
+          ['p', getPublicKey(key)],
+          ['k', '9'],
+        ],
+      },
+      key,
+    );
+    const db = new PublicGroupData(getPublicKey(key));
+    await db.putActions(parsePublicRoom(definition).address, [
+      { event: reaction, targets: [savedMessage.id!] },
+    ]);
+    await db.close();
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let waiting = false;
+    const original = PublicGroupData.prototype[method];
+    vi.spyOn(PublicGroupData.prototype, method).mockImplementation(async function (...args) {
+      const rows = await (original as (...args: unknown[]) => Promise<PublicGroupMessage[]>).apply(
+        this,
+        args,
+      );
+      if (!waiting) {
+        waiting = true;
+        await held;
+      }
+      return rows;
+    });
+    const opening = runtime.open(link);
+    try {
+      await vi.waitFor(() => expect(waiting).toBe(true));
+      expect(get(runtime.state).stale).toBe(false);
+      await runtime.send('Sent before local history finishes');
+      expect(
+        get(runtime.state).messages.some((e) => e.content === 'Sent before local history finishes'),
+      ).toBe(true);
+    } finally {
+      release();
+      await opening;
+    }
+    await vi.waitFor(() => {
+      const contents = get(runtime.state).messages.map((e) => e.content);
+      expect(contents.filter((text) => text === 'Sent before local history finishes')).toHaveLength(
+        1,
+      );
+      expect(contents).toContain('Saved before reopening');
+      expect(get(runtime.state).messages.find((e) => e.id === savedMessage.id)?.activity).toEqual(
+        expect.arrayContaining([expect.objectContaining({ id: reaction.id })]),
+      );
+    });
+  },
+);
 
 it.each(['blocked', 'untrusted'] as const)(
   'enforces cached %s policy while the refresh is pending',

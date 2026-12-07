@@ -1,5 +1,5 @@
-import { relayFailureKind, relayStatusRetryAt } from '#src/stores/nostr/relayTrafficPolicy.ts';
-import { NostrKind } from '#src/lib/nostr/client.ts';
+import { relayStatusAllowsRetry } from '#src/stores/nostr/relayTrafficPolicy.ts';
+import { NostrKind, type NostrEvent } from '#src/lib/nostr/client.ts';
 import { chatDataService } from '#src/services/chatDataService.ts';
 import { inputSanitizerService } from '#src/services/inputSanitizerService.ts';
 import { nostrEventDataService } from '#src/services/nostrEventDataService.ts';
@@ -11,7 +11,7 @@ import {
   OUTBOUND_MESSAGE_REPLAY_STARTUP_DELAY_MS,
   OUTBOUND_MESSAGE_REPLAY_SWEEP_INTERVAL_MS,
 } from '#src/stores/nostr/constants.ts';
-import type { MessageRelayStatus } from '#src/types/chat.ts';
+import type { Chat, MessageRelayStatus } from '#src/types/chat.ts';
 
 interface RetryDirectMessageRelayOptions {
   trigger?: string;
@@ -24,6 +24,12 @@ interface OutboundMessageReplayRuntimeDeps {
     details: Record<string, unknown>,
     level?: 'info' | 'warn' | 'error',
   ) => void;
+  canRetryGroupEpochTicket: (event: NostrEvent) => Promise<boolean>;
+  retryGroupEpochTicketRelay: (
+    eventId: string,
+    relayUrl: string,
+    options?: RetryDirectMessageRelayOptions,
+  ) => Promise<void>;
   retryDirectMessageRelay: (
     messageId: number,
     relayUrl: string,
@@ -33,7 +39,12 @@ interface OutboundMessageReplayRuntimeDeps {
 }
 
 type OutboundReplayReason =
-  'startup' | 'browser-online' | 'relay-connected' | 'periodic-sweep' | 'reconnect-healing';
+  | 'startup'
+  | 'browser-online'
+  | 'relay-connected'
+  | 'periodic-sweep'
+  | 'reconnect-healing'
+  | 'group-opened';
 
 function isBrowserOffline(): boolean {
   return typeof navigator !== 'undefined' && navigator.onLine === false;
@@ -70,11 +81,7 @@ function shouldReplayRelayStatus(
     return false;
   }
 
-  if (
-    relayFailureKind(relayStatus.detail) === 'terminal' ||
-    relayStatusRetryAt(relayStatus) > Date.now()
-  )
-    return false;
+  if (!relayStatusAllowsRetry(relayStatus)) return false;
   return toRetryAgeMs(relayStatus.updated_at) >= OUTBOUND_MESSAGE_REPLAY_RETRY_COOLDOWN_MS;
 }
 
@@ -122,6 +129,8 @@ export function createOutboundMessageReplayRuntime({
   getLoggedInPublicKeyHex,
   logMessageRelayDiagnostics,
   retryDirectMessageRelay,
+  canRetryGroupEpochTicket,
+  retryGroupEpochTicketRelay,
 }: OutboundMessageReplayRuntimeDeps) {
   let outboundMessageReplayTimeoutId: ReturnType<typeof globalThis.setTimeout> | null = null;
   let outboundMessageReplayScheduledAt = 0;
@@ -130,8 +139,10 @@ export function createOutboundMessageReplayRuntime({
   let outboundMessageReplayQueuedDelayMs: number | null = null;
   let hasOutboundMessageReplayOnlineListener = false;
   let started = false;
+  let generation = 0;
   const connectedRelayUrls = new Set<string>();
   const lastAttempts = new Map<string, number>();
+  const openedGroupTicketIds = new Set<string>();
 
   function clearReplayTimer(): void {
     if (outboundMessageReplayTimeoutId !== null) {
@@ -183,7 +194,8 @@ export function createOutboundMessageReplayRuntime({
 
     if (outboundMessageReplayRunPromise) {
       // Equivalent lifecycle notifications join the current pass.
-      if (reason === 'relay-connected') queueReplayWhileRunning(reason, normalizedDelayMs);
+      if (reason === 'relay-connected' || reason === 'group-opened')
+        queueReplayWhileRunning(reason, normalizedDelayMs);
       return;
     }
 
@@ -200,7 +212,16 @@ export function createOutboundMessageReplayRuntime({
     outboundMessageReplayScheduledAt = nextScheduledAt;
     outboundMessageReplayTimeoutId = globalThis.setTimeout(() => {
       clearReplayTimer();
-      void runOutboundMessageReplay(reason);
+      void runOutboundMessageReplay(reason).catch((error) => {
+        logMessageRelayDiagnostics(
+          'outbox-replay-failed',
+          {
+            reason,
+            error: error instanceof Error ? error.message : String(error),
+          },
+          'warn',
+        );
+      });
     }, normalizedDelayMs);
   }
 
@@ -209,6 +230,10 @@ export function createOutboundMessageReplayRuntime({
       return outboundMessageReplayRunPromise;
     }
 
+    const account = getLoggedInPublicKeyHex();
+    const runGeneration = generation;
+    const isCurrentSession = () =>
+      generation === runGeneration && getLoggedInPublicKeyHex() === account;
     outboundMessageReplayRunPromise = (async () => {
       if (!getLoggedInPublicKeyHex()) {
         return;
@@ -223,18 +248,37 @@ export function createOutboundMessageReplayRuntime({
       }
 
       const relayScope = reason === 'relay-connected' ? new Set(connectedRelayUrls) : null;
-      connectedRelayUrls.clear();
+      if (reason !== 'group-opened') connectedRelayUrls.clear();
       let attemptedRelayCount = 0;
       let replayedEventCount = 0;
       let skippedEventCount = 0;
 
       await Promise.all([chatDataService.init(), nostrEventDataService.init()]);
-      const outboundEvents = await nostrEventDataService.listEventsByDirection('out');
-
-      outer: for (const outboundEvent of outboundEvents) {
+      if (!isCurrentSession()) return;
+      const ticketIds = [...openedGroupTicketIds];
+      const openedTickets = new Set(ticketIds);
+      openedGroupTicketIds.clear();
+      // Opening a group reads only its recorded tickets, never the message history.
+      // Other lifecycle passes already cover these tickets in the normal outbox.
+      async function* candidates() {
+        if (reason !== 'group-opened') {
+          yield* await nostrEventDataService.listEventsByDirection('out');
+          return;
+        }
+        for (let offset = 0; offset < ticketIds.length && isCurrentSession(); offset += 50) {
+          const rows = await nostrEventDataService.getEventsByIds(
+            ticketIds.slice(offset, offset + 50),
+          );
+          yield* rows.values();
+        }
+      }
+      outer: for await (const outboundEvent of candidates()) {
+        if (!isCurrentSession()) return;
+        const isTicket = outboundEvent.event.kind === 1014;
         if (
           outboundEvent.direction !== 'out' ||
-          outboundEvent.event.kind !== NostrKind.PrivateDirectMessage
+          (reason === 'group-opened' && !isTicket) ||
+          (!isTicket && outboundEvent.event.kind !== NostrKind.PrivateDirectMessage)
         ) {
           continue;
         }
@@ -244,9 +288,11 @@ export function createOutboundMessageReplayRuntime({
             .filter((relayStatus) =>
               shouldReplayRelayStatus(relayStatus, { forceImmediate: false }),
             )
+            .filter((relayStatus) => !isTicket || relayStatus.scope === 'recipient')
             .filter(
               (relayStatus) =>
                 (!relayScope ||
+                  (isTicket && openedTickets.has(outboundEvent.event.id!)) ||
                   relayScope.has(
                     inputSanitizerService.normalizeRelayWs(relayStatus.relay_url) ?? '',
                   )) &&
@@ -261,8 +307,13 @@ export function createOutboundMessageReplayRuntime({
           continue;
         }
 
-        const message = await chatDataService.getMessageByEventId(outboundEvent.event.id);
-        if (!message) {
+        // Tickets share the existing retry budget and policy, but never replay an
+        // obsolete epoch, removed member, or superseded invitation.
+        if (isTicket && !(await canRetryGroupEpochTicket(outboundEvent.event))) continue;
+        const message = isTicket
+          ? null
+          : await chatDataService.getMessageByEventId(outboundEvent.event.id);
+        if (!isTicket && !message) {
           skippedEventCount += 1;
           logMessageRelayDiagnostics(
             'outbox-replay-skip',
@@ -279,6 +330,7 @@ export function createOutboundMessageReplayRuntime({
 
         replayedEventCount += 1;
         for (const relayStatus of retryableRelayStatuses) {
+          if (!isCurrentSession()) return;
           if (attemptedRelayCount >= OUTBOUND_MESSAGE_REPLAY_MAX_RETRY_TARGETS_PER_SWEEP) {
             break outer;
           }
@@ -290,7 +342,7 @@ export function createOutboundMessageReplayRuntime({
           attemptedRelayCount += 1;
           logMessageRelayDiagnostics('outbox-retry-start', {
             reason,
-            messageId: message.id,
+            messageId: message?.id,
             eventId: outboundEvent.event.id,
             relayUrl: relayStatus.relay_url,
             scope: relayStatus.scope,
@@ -298,12 +350,18 @@ export function createOutboundMessageReplayRuntime({
           });
 
           try {
-            await retryDirectMessageRelay(message.id, relayStatus.relay_url, relayStatus.scope, {
-              trigger: `outbox:${reason}`,
-            });
+            if (isTicket) {
+              await retryGroupEpochTicketRelay(outboundEvent.event.id!, relayStatus.relay_url, {
+                trigger: `outbox:${reason}`,
+              });
+            } else {
+              await retryDirectMessageRelay(message!.id, relayStatus.relay_url, relayStatus.scope, {
+                trigger: `outbox:${reason}`,
+              });
+            }
             logMessageRelayDiagnostics('outbox-retry-success', {
               reason,
-              messageId: message.id,
+              messageId: message?.id,
               eventId: outboundEvent.event.id,
               relayUrl: relayStatus.relay_url,
               scope: relayStatus.scope,
@@ -313,7 +371,7 @@ export function createOutboundMessageReplayRuntime({
               'outbox-retry-failed',
               {
                 reason,
-                messageId: message.id,
+                messageId: message?.id,
                 eventId: outboundEvent.event.id,
                 relayUrl: relayStatus.relay_url,
                 scope: relayStatus.scope,
@@ -335,6 +393,7 @@ export function createOutboundMessageReplayRuntime({
         });
       }
     })().finally(() => {
+      if (!isCurrentSession()) return;
       outboundMessageReplayRunPromise = null;
 
       if (
@@ -375,11 +434,24 @@ export function createOutboundMessageReplayRuntime({
     queueOutboundMessageReplay('relay-connected', OUTBOUND_MESSAGE_REPLAY_RELAY_RECONNECT_DELAY_MS);
   }
 
+  function notifyGroupOpened(chat: Chat): void {
+    if (chat.type !== 'group' || !getLoggedInPublicKeyHex()) return;
+    const deliveries = chat.meta.group_member_ticket_deliveries ?? [];
+    const epoch = deliveries.reduce((latest, row) => Math.max(latest, row.epoch_number), -1);
+    for (const delivery of deliveries) {
+      if (delivery.epoch_number === epoch) openedGroupTicketIds.add(delivery.event_id);
+    }
+    if (openedGroupTicketIds.size)
+      queueOutboundMessageReplay('group-opened', OUTBOUND_MESSAGE_REPLAY_STARTUP_DELAY_MS);
+  }
+
   function resetOutboundMessageReplayRuntimeState(): void {
+    generation++;
     clearReplayTimer();
     started = false;
     connectedRelayUrls.clear();
     lastAttempts.clear();
+    openedGroupTicketIds.clear();
     outboundMessageReplayQueuedReason = null;
     outboundMessageReplayQueuedDelayMs = null;
     outboundMessageReplayRunPromise = null;
@@ -391,6 +463,7 @@ export function createOutboundMessageReplayRuntime({
   }
 
   return {
+    notifyGroupOpened,
     notifyRelayConnected,
     queueOutboundMessageReplay,
     resetOutboundMessageReplayRuntimeState,

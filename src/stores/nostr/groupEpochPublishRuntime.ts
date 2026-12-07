@@ -1,3 +1,4 @@
+import { getOrCreateOutboundGiftWrap } from '#src/stores/nostr/outboundGiftWrap.ts';
 import type { createGroupRecoveryRuntime } from './groupRecoveryRuntime.ts';
 import NostrClient, {
   ClientEvent,
@@ -334,7 +335,13 @@ export function createGroupEpochPublishRuntime({
     try {
       await ensureRelayConnections(relayUrls);
       const recipient = new NostrUser({ pubkey: normalizedMemberPublicKey });
-      const giftWrapEvent = await giftWrapSignedEvent(epochTicketEvent, recipient, groupSigner);
+      if (!storedEpochTicketEvent) throw new Error('Failed to persist the epoch ticket.');
+      const giftWrapEvent = new ClientEvent(
+        ndk,
+        await getOrCreateOutboundGiftWrap(storedEpochTicketEvent, 'recipient', () =>
+          giftWrapSignedEvent(epochTicketEvent, recipient, groupSigner),
+        ),
+      );
       publishResult = await publishEventWithRelayStatuses(giftWrapEvent, relayUrls, 'recipient');
     } catch (error) {
       const failureDetail =

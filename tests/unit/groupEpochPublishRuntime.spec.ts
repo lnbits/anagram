@@ -1,11 +1,20 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import NostrClient, { NostrPrivateKeySigner } from '#src/lib/nostr/client.ts';
+import { nostrEventDataService } from '#src/services/nostrEventDataService.ts';
 import { contactsService } from '#src/services/contactsService.ts';
 import type { RelaySaveStatus } from '#src/stores/nostr/types.ts';
 import { createGroupEpochPublishRuntime } from '#src/stores/nostr/groupEpochPublishRuntime.ts';
 
 afterEach(() => vi.restoreAllMocks());
 function setup() {
+  const saved = new Map();
+  vi.spyOn(nostrEventDataService, 'getEventById').mockImplementation(
+    async (id) => saved.get(id) ?? null,
+  );
+  vi.spyOn(nostrEventDataService, 'upsertEvent').mockImplementation(async (entry) => {
+    saved.set(entry.event.id, entry);
+    return entry as any;
+  });
   const group = NostrPrivateKeySigner.generate(),
     owner = NostrPrivateKeySigner.generate(),
     member = NostrPrivateKeySigner.generate();
@@ -155,8 +164,13 @@ describe('recoverable group membership publication', () => {
     expect(f.recovery.update).not.toHaveBeenCalled();
     const tickets = f.deps.giftWrapSignedEvent.mock.calls.map(([event]) => event);
     expect(tickets).toHaveLength(4);
-    expect(tickets.every((event) => event.content === f.secret.epoch_privkey &&
-      event.tags.some((tag: string[]) => tag[0] === 'epoch' && tag[1] === '1'))).toBe(true);
+    expect(
+      tickets.every(
+        (event) =>
+          event.content === f.secret.epoch_privkey &&
+          event.tags.some((tag: string[]) => tag[0] === 'epoch' && tag[1] === '1'),
+      ),
+    ).toBe(true);
   });
   it('reports unacknowledged ticket deliveries instead of treating them as success', async () => {
     const f = setup();

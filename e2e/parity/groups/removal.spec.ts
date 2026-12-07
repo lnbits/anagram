@@ -277,3 +277,66 @@ test('removal errors and progress stay visible in a long member list', async ({ 
     await disposeUsers(owner);
   }
 });
+
+for (const refused of [false, true]) {
+  test(`epoch ticket outbox ${refused ? 'does not retry an explicit refusal' : 'retries a timeout with the identical envelope'}`, async ({
+    browser,
+  }) => {
+    const owner = await bootstrapUser(browser, TEST_ACCOUNTS.groupRemovalOwner);
+    const member = await bootstrapUser(browser, TEST_ACCOUNTS.groupRemovalBob);
+    const attempts: string[] = [];
+    try {
+      await owner.page.routeWebSocket(E2E_RELAY_URL, (socket) => {
+        const server = socket.connectToServer();
+        socket.onMessage((message) => {
+          const frame = JSON.parse(String(message));
+          const event = frame[0] === 'EVENT' ? frame[1] : null;
+          if (
+            event?.kind === 1059 &&
+            event.tags.some(
+              (tag: string[]) => tag[0] === 'p' && tag[1] === member.session.publicKey,
+            )
+          ) {
+            attempts.push(event.id);
+            if (refused) {
+              socket.send(JSON.stringify(['OK', event.id, false, 'blocked: invitation refused']));
+              return;
+            }
+            // Drop the first delivery and its ACK; the outbox must recover without a click.
+            if (attempts.length === 1) return;
+          }
+          server.send(message);
+        });
+      });
+      await reloadAndWaitForApp(owner.page);
+      const group = await createGroup(owner.page, {
+        name: `Ticket retry ${refused} ${Date.now()}`,
+        about: '',
+      });
+      await addGroupMembersAndPublish(owner.page, [member.session.publicKey], true);
+      await navigateToChat(owner.page, group);
+      // Opening the group may queue ticket work, but the composer stays usable.
+      await sendMessage(owner.page, `while-ticket-delivery-is-pending-${Date.now()}`, {
+        chatId: group,
+      });
+      if (refused) {
+        // Covers two periodic outbox passes after the failure.
+        await owner.page.waitForTimeout(32000);
+        expect(attempts).toHaveLength(1);
+      } else {
+        await expect.poll(() => attempts.length, { timeout: 45000 }).toBe(2);
+        expect(new Set(attempts).size).toBe(1);
+        await openRequests(member.page, { publicKey: group });
+        await acceptFirstRequest(member.page, { publicKey: group });
+        await navigateToChat(owner.page, group);
+        const message = `after-automatic-ticket-retry-${Date.now()}`;
+        await sendMessage(owner.page, message, { chatId: group });
+        await navigateToChat(member.page, group);
+        await waitForThreadMessage(member.page, message, { chatId: group });
+      }
+      await expectNoUnexpectedBrowserErrors([owner, member]);
+    } finally {
+      await disposeUsers(owner, member);
+    }
+  });
+}

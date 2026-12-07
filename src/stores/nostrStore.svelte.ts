@@ -151,7 +151,7 @@ import {
   shouldPreserveExistingGroupRelaysValue,
 } from '#src/stores/nostr/valueUtils.ts';
 import { useRelayStore } from '#src/stores/relayStore.ts';
-import type { ChatGroupEpochKey, MessageRelayStatus } from '#src/types/chat.ts';
+import type { Chat, ChatGroupEpochKey, MessageRelayStatus } from '#src/types/chat.ts';
 import type { ContactRecord } from '#src/types/contact.ts';
 import {
   buildBlossomUploadAuthorization,
@@ -290,6 +290,7 @@ export const useNostrStore = createStore('nostrStore', (onDispose) => {
   ) => void = () => {};
   let queuePrivateMessagesWatchdogRuntime: (delayMs?: number) => void = () => {};
   let queueOutboundMessageReplayRuntime: (reason: string, delayMs?: number) => void = () => {};
+  let notifyOutboundMessageReplayGroupOpenedRuntime: (chat: Chat) => void = () => {};
   let notifyOutboundMessageReplayRelayConnectedRuntime: (relayUrl: string) => void = () => {};
   let notifyReconnectHealingBrowserOnlineRuntime: () => void = () => {};
   let notifyReconnectHealingVisibilityHiddenRuntime: () => void = () => {};
@@ -978,6 +979,8 @@ export const useNostrStore = createStore('nostrStore', (onDispose) => {
       const previous = chatStore.visibleChatId;
       chatStore.setVisibleChatId(chatId);
       if (chatId && chatId !== previous) {
+        const chat = chatStore.chats.find((entry) => entry.id === chatId);
+        if (chat) notifyOutboundMessageReplayGroupOpenedRuntime(chat);
         void chatStore
           .markAsRead(chatId)
           .then((cursor) => {
@@ -2338,6 +2341,7 @@ export const useNostrStore = createStore('nostrStore', (onDispose) => {
     resolveIdentifier,
     retryDirectMessageRelay,
     retryGroupEpochTicketRelay,
+    canRetryGroupEpochTicket,
     savePrivateKey,
     savePrivateKeyFromNsec,
     sendDirectMessage,
@@ -2347,6 +2351,7 @@ export const useNostrStore = createStore('nostrStore', (onDispose) => {
     validateNsec,
     validatePrivateKey,
   } = createUserActions({
+    groupRecovery,
     prepareOutgoingPrivateMessage,
     appendRelayStatusesToGroupMemberTicketEvent,
     appendRelayStatusesToMessageEvent,
@@ -2376,15 +2381,19 @@ export const useNostrStore = createStore('nostrStore', (onDispose) => {
     toIsoTimestampFromUnix,
   });
   const {
+    notifyGroupOpened: notifyOutboundMessageReplayGroupOpenedImpl,
     queueOutboundMessageReplay: queueOutboundMessageReplayImpl,
     notifyRelayConnected: notifyOutboundMessageReplayRelayConnectedImpl,
     resetOutboundMessageReplayRuntimeState: resetOutboundMessageReplayRuntimeStateImpl,
     startOutboundMessageReplay: startOutboundMessageReplayImpl,
   } = createOutboundMessageReplayRuntime({
+    canRetryGroupEpochTicket,
+    retryGroupEpochTicketRelay,
     getLoggedInPublicKeyHex,
     logMessageRelayDiagnostics,
     retryDirectMessageRelay,
   });
+  notifyOutboundMessageReplayGroupOpenedRuntime = notifyOutboundMessageReplayGroupOpenedImpl;
   queueOutboundMessageReplayRuntime = queueOutboundMessageReplayImpl;
   notifyOutboundMessageReplayRelayConnectedRuntime =
     notifyOutboundMessageReplayRelayConnectedImpl;

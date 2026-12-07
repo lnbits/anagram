@@ -470,6 +470,65 @@ for (const width of [1280, 390]) {
   });
 }
 
+for (const width of [1280, 390]) {
+  test(`public composer posts while local history is pending at ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 844 });
+    await login(page);
+    const { address } = await create(page, 'Slow local public history');
+    const input = page.getByLabel('Public message', { exact: true });
+    await input.fill('Saved before leaving');
+    await page.getByRole('button', { name: 'Send message', exact: true }).click();
+    await expect(
+      page.getByTestId('public-message').filter({ hasText: 'Saved before leaving' }),
+    ).toBeVisible();
+    await navigateInApp(page, '/chats');
+    await page.evaluate(async (address) => {
+      const { PublicGroupData } = await import('/src/services/publicGroupData.ts');
+      const original = PublicGroupData.prototype.page;
+      const testWindow = window as typeof window & {
+        historyWaiting?: boolean;
+        releasePublicHistory?: () => void;
+      };
+      const held = new Promise<void>((resolve) => {
+        testWindow.releasePublicHistory = resolve;
+      });
+      PublicGroupData.prototype.page = async function (...args) {
+        const rows = await original.apply(this, args);
+        if (args[0] === address && !testWindow.historyWaiting) {
+          testWindow.historyWaiting = true;
+          await held;
+        }
+        return rows;
+      };
+    }, address);
+    await page
+      .getByTestId('public-chat-item')
+      .filter({ hasText: 'Slow local public history' })
+      .click();
+    await expect
+      .poll(() =>
+        page.evaluate(
+          () => (window as typeof window & { historyWaiting?: boolean }).historyWaiting,
+        ),
+      )
+      .toBe(true);
+    await expect(input).toBeEnabled({ timeout: 1500 });
+    await input.fill('Posted while local history was held');
+    await page.getByRole('button', { name: 'Send message', exact: true }).click();
+    const sent = page
+      .getByTestId('public-message')
+      .filter({ hasText: 'Posted while local history was held' });
+    await expect(sent).toBeVisible();
+    await page.evaluate(() =>
+      (window as typeof window & { releasePublicHistory?: () => void }).releasePublicHistory?.(),
+    );
+    await expect(
+      page.getByTestId('public-message').filter({ hasText: 'Saved before leaving' }),
+    ).toBeVisible();
+    await expect(sent).toHaveCount(1);
+  });
+}
+
 test('a stalled replica does not block opening, posting or cached re-entry', async ({ page }) => {
   await page.routeWebSocket('wss://stalled.example.org/**', () => {});
   const owner = await login(page);

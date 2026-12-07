@@ -1,6 +1,6 @@
 import { NostrKind } from '#src/lib/nostr/client.ts';
 import { createOutboundMessageReplayRuntime } from '#src/stores/nostr/outboundMessageReplayRuntime.ts';
-import type { MessageRelayStatus } from '#src/types/chat.ts';
+import type { Chat, MessageRelayStatus } from '#src/types/chat.ts';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const serviceMocks = vi.hoisted(() => ({
@@ -11,6 +11,7 @@ const serviceMocks = vi.hoisted(() => ({
   nostrEventDataService: {
     init: vi.fn(),
     listEventsByDirection: vi.fn(),
+    getEventsByIds: vi.fn(),
   },
 }));
 
@@ -53,6 +54,7 @@ describe('outboundMessageReplayRuntime', () => {
     });
     serviceMocks.nostrEventDataService.init.mockResolvedValue(undefined);
     serviceMocks.nostrEventDataService.listEventsByDirection.mockResolvedValue([]);
+    serviceMocks.nostrEventDataService.getEventsByIds.mockResolvedValue(new Map());
   });
 
   afterEach(() => {
@@ -80,6 +82,8 @@ describe('outboundMessageReplayRuntime', () => {
       },
     ]);
     const runtime = createOutboundMessageReplayRuntime({
+      canRetryGroupEpochTicket: vi.fn().mockResolvedValue(false),
+      retryGroupEpochTicketRelay: vi.fn(),
       getLoggedInPublicKeyHex: () => 'f'.repeat(64),
       logMessageRelayDiagnostics: vi.fn(),
       retryDirectMessageRelay,
@@ -145,6 +149,8 @@ describe('outboundMessageReplayRuntime', () => {
     ]);
 
     const runtime = createOutboundMessageReplayRuntime({
+      canRetryGroupEpochTicket: vi.fn().mockResolvedValue(false),
+      retryGroupEpochTicketRelay: vi.fn(),
       getLoggedInPublicKeyHex: () => 'f'.repeat(64),
       logMessageRelayDiagnostics,
       retryDirectMessageRelay,
@@ -204,6 +210,8 @@ describe('outboundMessageReplayRuntime', () => {
     ]);
 
     const runtime = createOutboundMessageReplayRuntime({
+      canRetryGroupEpochTicket: vi.fn().mockResolvedValue(false),
+      retryGroupEpochTicketRelay: vi.fn(),
       getLoggedInPublicKeyHex: () => 'f'.repeat(64),
       logMessageRelayDiagnostics,
       retryDirectMessageRelay,
@@ -240,6 +248,8 @@ describe('outboundMessageReplayRuntime', () => {
       },
     ]);
     const runtime = createOutboundMessageReplayRuntime({
+      canRetryGroupEpochTicket: vi.fn().mockResolvedValue(false),
+      retryGroupEpochTicketRelay: vi.fn(),
       getLoggedInPublicKeyHex: () => 'a'.repeat(64),
       logMessageRelayDiagnostics: vi.fn(),
       retryDirectMessageRelay: retry,
@@ -263,6 +273,8 @@ describe('outboundMessageReplayRuntime', () => {
   it('joins concurrent replay operations and an empty outbox produces no publication', async () => {
     const retry = vi.fn(async () => {});
     const runtime = createOutboundMessageReplayRuntime({
+      canRetryGroupEpochTicket: vi.fn().mockResolvedValue(false),
+      retryGroupEpochTicketRelay: vi.fn(),
       getLoggedInPublicKeyHex: () => 'a'.repeat(64),
       logMessageRelayDiagnostics: vi.fn(),
       retryDirectMessageRelay: retry,
@@ -276,4 +288,194 @@ describe('outboundMessageReplayRuntime', () => {
     expect(retry).not.toHaveBeenCalled();
     runtime.resetOutboundMessageReplayRuntimeState();
   });
+  it('applies the message refusal, cooldown and reconnect policy to current tickets', async () => {
+    const retryTicket = vi.fn().mockResolvedValue(undefined);
+    const canRetry = vi.fn(async (event) => event.id === 'current');
+    const statuses = [
+      makeRelayStatus({ relay_url: 'wss://offline/', detail: 'offline' }),
+      makeRelayStatus({ relay_url: 'wss://blocked/', detail: 'relay-rejected: no' }),
+      makeRelayStatus({
+        relay_url: 'wss://limited/',
+        detail: 'rate-limited: wait',
+        retry_after: new Date(Date.now() + 120000).toISOString(),
+      }),
+      makeRelayStatus({ relay_url: 'wss://published/', status: 'published' }),
+    ];
+    serviceMocks.nostrEventDataService.listEventsByDirection.mockResolvedValue(
+      ['old', 'current'].map((id) => ({
+        direction: 'out',
+        event: { kind: 1014, id },
+        relay_statuses: statuses,
+      })),
+    );
+    const runtime = createOutboundMessageReplayRuntime({
+      getLoggedInPublicKeyHex: () => 'f'.repeat(64),
+      logMessageRelayDiagnostics: vi.fn(),
+      retryDirectMessageRelay: vi.fn(),
+      canRetryGroupEpochTicket: canRetry,
+      retryGroupEpochTicketRelay: retryTicket,
+    });
+    await runtime.runOutboundMessageReplay('startup');
+    await runtime.runOutboundMessageReplay('browser-online');
+    expect(retryTicket).toHaveBeenCalledTimes(1);
+    expect(retryTicket).toHaveBeenCalledWith('current', 'wss://offline/', {
+      trigger: 'outbox:startup',
+    });
+    runtime.resetOutboundMessageReplayRuntimeState();
+    vi.setSystemTime(Date.now() + 120001);
+    runtime.notifyRelayConnected('wss://limited/');
+    await runtime.runOutboundMessageReplay('relay-connected');
+    expect(retryTicket).toHaveBeenCalledTimes(2);
+    expect(retryTicket).toHaveBeenLastCalledWith('current', 'wss://limited/', {
+      trigger: 'outbox:relay-connected',
+    });
+    expect(serviceMocks.chatDataService.getMessageByEventId).not.toHaveBeenCalled();
+    runtime.resetOutboundMessageReplayRuntimeState();
+  });
+
+  it('shares the six-target budget between messages and tickets', async () => {
+    const retryMessage = vi.fn().mockResolvedValue(undefined),
+      retryTicket = vi.fn().mockResolvedValue(undefined);
+    serviceMocks.nostrEventDataService.listEventsByDirection.mockResolvedValue(
+      Array.from({ length: 10 }, (_, i) => ({
+        direction: 'out',
+        event: { id: `event-${i}`, kind: i % 2 ? 1014 : 14 },
+        relay_statuses: [makeRelayStatus({ relay_url: 'wss://relay/' })],
+      })),
+    );
+    const runtime = createOutboundMessageReplayRuntime({
+      getLoggedInPublicKeyHex: () => 'f'.repeat(64),
+      logMessageRelayDiagnostics: vi.fn(),
+      retryDirectMessageRelay: retryMessage,
+      canRetryGroupEpochTicket: vi.fn().mockResolvedValue(true),
+      retryGroupEpochTicketRelay: retryTicket,
+    });
+    await runtime.runOutboundMessageReplay('periodic-sweep');
+    expect(retryMessage).toHaveBeenCalledTimes(3);
+    expect(retryTicket).toHaveBeenCalledTimes(3);
+    runtime.resetOutboundMessageReplayRuntimeState();
+  });
+
+  it('stops a previous account sweep after a reset during ticket validation', async () => {
+    const retryTicket = vi.fn();
+    serviceMocks.nostrEventDataService.listEventsByDirection.mockResolvedValue([
+      {
+        direction: 'out',
+        event: { kind: 1014, id: 'current' },
+        relay_statuses: [makeRelayStatus({ relay_url: 'wss://relay/' })],
+      },
+    ]);
+    const runtime = createOutboundMessageReplayRuntime({
+      getLoggedInPublicKeyHex: () => 'f'.repeat(64),
+      logMessageRelayDiagnostics: vi.fn(),
+      retryDirectMessageRelay: vi.fn(),
+      canRetryGroupEpochTicket: async () => {
+        runtime.resetOutboundMessageReplayRuntimeState();
+        return true;
+      },
+      retryGroupEpochTicketRelay: retryTicket,
+    });
+    await runtime.runOutboundMessageReplay('startup');
+    expect(retryTicket).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+  it('queues only the opened group tickets in the background with shared refusal and cooldown checks', async () => {
+    const retryTicket = vi.fn().mockResolvedValue(undefined);
+    const retryMessage = vi.fn();
+    const rows = ['current', 'superseded'].map((id) => ({
+      direction: 'out',
+      event: { id, kind: 1014 },
+      relay_statuses: [
+        makeRelayStatus({ relay_url: 'wss://offline/', detail: 'timeout' }),
+        makeRelayStatus({ relay_url: 'wss://blocked/', detail: 'blocked: no' }),
+        makeRelayStatus({ relay_url: 'wss://published/', status: 'published' }),
+        makeRelayStatus({
+          relay_url: 'wss://limited/',
+          retry_after: new Date(Date.now() + 120000).toISOString(),
+        }),
+      ],
+    }));
+    serviceMocks.nostrEventDataService.getEventsByIds.mockResolvedValue(
+      new Map(rows.map((row) => [row.event.id, row])),
+    );
+    const runtime = createOutboundMessageReplayRuntime({
+      getLoggedInPublicKeyHex: () => 'f'.repeat(64),
+      logMessageRelayDiagnostics: vi.fn(),
+      retryDirectMessageRelay: retryMessage,
+      canRetryGroupEpochTicket: vi.fn(async (event) => event.id === 'current'),
+      retryGroupEpochTicketRelay: retryTicket,
+    });
+    const chat = {
+      type: 'group',
+      meta: {
+        group_member_ticket_deliveries: [
+          { event_id: 'old', epoch_number: 2 },
+          { event_id: 'current', epoch_number: 3 },
+          { event_id: 'superseded', epoch_number: 3 },
+        ],
+      },
+    } as Chat;
+    runtime.notifyGroupOpened(chat);
+    runtime.notifyGroupOpened(chat);
+    expect(serviceMocks.nostrEventDataService.getEventsByIds).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(serviceMocks.nostrEventDataService.getEventsByIds).toHaveBeenCalledExactlyOnceWith([
+      'current',
+      'superseded',
+    ]);
+    expect(retryTicket).toHaveBeenCalledExactlyOnceWith('current', 'wss://offline/', {
+      trigger: 'outbox:group-opened',
+    });
+    runtime.notifyGroupOpened(chat);
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(retryTicket).toHaveBeenCalledTimes(1);
+    expect(retryMessage).not.toHaveBeenCalled();
+    expect(serviceMocks.nostrEventDataService.listEventsByDirection).not.toHaveBeenCalled();
+    expect(serviceMocks.chatDataService.getMessageByEventId).not.toHaveBeenCalled();
+    runtime.resetOutboundMessageReplayRuntimeState();
+  });
+
+  it('bounds opened-group ticket reads and retries, and discards queued work on account reset', async () => {
+    const retryTicket = vi.fn().mockResolvedValue(undefined);
+    serviceMocks.nostrEventDataService.getEventsByIds.mockImplementation(
+      async (ids: string[]) =>
+        new Map(
+          ids.map((id) => [
+            id,
+            {
+              direction: 'out',
+              event: { id, kind: 1014 },
+              relay_statuses: [makeRelayStatus({ relay_url: 'wss://offline/' })],
+            },
+          ]),
+        ),
+    );
+    const runtime = createOutboundMessageReplayRuntime({
+      getLoggedInPublicKeyHex: () => 'f'.repeat(64),
+      logMessageRelayDiagnostics: vi.fn(),
+      retryDirectMessageRelay: vi.fn(),
+      canRetryGroupEpochTicket: vi.fn().mockResolvedValue(true),
+      retryGroupEpochTicketRelay: retryTicket,
+    });
+    const chat = {
+      type: 'group',
+      meta: {
+        group_member_ticket_deliveries: Array.from({ length: 120 }, (_, i) => ({
+          event_id: `ticket-${i}`,
+          epoch_number: 3,
+        })),
+      },
+    } as Chat;
+    runtime.notifyGroupOpened(chat);
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(serviceMocks.nostrEventDataService.getEventsByIds).toHaveBeenCalledTimes(1);
+    expect(serviceMocks.nostrEventDataService.getEventsByIds.mock.calls[0][0]).toHaveLength(50);
+    expect(retryTicket).toHaveBeenCalledTimes(6);
+    runtime.notifyGroupOpened(chat);
+    runtime.resetOutboundMessageReplayRuntimeState();
+    await vi.advanceTimersByTimeAsync(20000);
+    expect(retryTicket).toHaveBeenCalledTimes(6);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
 });

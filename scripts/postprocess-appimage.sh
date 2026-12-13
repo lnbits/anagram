@@ -48,6 +48,9 @@ if [[ -n "${ANAGRAM_GSTREAMER_PREFIX:-}" ]]; then
   cp -a "$ANAGRAM_GSTREAMER_PREFIX/share/licenses/." "$app_dir/usr/share/licenses/"
 fi
 
+# Extraction can leave directories at 0700; make the staged bundle accessible to all users.
+chmod -R a+rX "$app_dir"
+
 repacked="$work_dir/$(basename "$output")"
 architecture="${ARCH:-$(uname -m)}"
 case "$architecture" in

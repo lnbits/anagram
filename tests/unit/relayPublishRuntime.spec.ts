@@ -1,7 +1,6 @@
 import NostrClient from '#src/lib/nostr/client.ts';
 import { contactsService } from '#src/services/contactsService.ts';
 import { NostrPrivateKeySigner, NostrRelaySet, NostrRelayStatus } from '#src/lib/nostr/client.ts';
-import { RELAY_PUBLISH_TIMEOUT_MS } from '#src/stores/nostr/constants.ts';
 import { createRelayPublishRuntime } from '#src/stores/nostr/relayPublishRuntime.ts';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -49,6 +48,7 @@ function createRuntime(
 describe('relayPublishRuntime', () => {
   afterEach(() => {
     vi.restoreAllMocks();
+    vi.useRealTimers();
   });
 
   it('persists the shared relay pause on failed messages, but clears it on success', async () => {
@@ -274,7 +274,7 @@ describe('relayPublishRuntime', () => {
       url: 'wss://rejecting.example/',
       publish: vi.fn(async () => {
         await Promise.resolve();
-        throw new Error('Relay rejected the event.');
+        throw new Error('relay-rejected: Policy violated and pubkey is not in our web of trust.');
       }),
     };
     vi.spyOn(NostrRelaySet, 'fromRelayUrls').mockReturnValue({
@@ -299,7 +299,7 @@ describe('relayPublishRuntime', () => {
           status: 'published',
         }),
         expect.objectContaining({
-          detail: 'Relay rejected the event.',
+          detail: 'relay-rejected: Policy violated and pubkey is not in our web of trust.',
           relay_url: 'wss://rejecting.example/',
           status: 'failed',
         }),
@@ -307,7 +307,8 @@ describe('relayPublishRuntime', () => {
     );
   });
 
-  it('accepts a delayed relay acknowledgement before the publish deadline', async () => {
+  it('accepts an acknowledgement after three seconds without retrying', async () => {
+    vi.useFakeTimers();
     const { runtime } = createRuntime();
     const delayedRelay = {
       status: NostrRelayStatus.CONNECTED,
@@ -315,7 +316,7 @@ describe('relayPublishRuntime', () => {
       publish: vi.fn(
         () =>
           new Promise<boolean>((resolve) => {
-            globalThis.setTimeout(() => resolve(true), 40);
+            globalThis.setTimeout(() => resolve(true), 3000);
           }),
       ),
     };
@@ -323,16 +324,27 @@ describe('relayPublishRuntime', () => {
       relays: new Set([delayedRelay]),
     } as never);
 
-    const result = await runtime.publishEventWithRelayStatuses(
-      {
-        ndk: {},
-        sig: 'signature',
-        sign: vi.fn(),
-      } as never,
-      ['wss://delayed.example/'],
-      'recipient',
-    );
+    let settled = false;
+    const pending = runtime
+      .publishEventWithRelayStatuses(
+        {
+          ndk: {},
+          sig: 'signature',
+          sign: vi.fn(),
+        } as never,
+        ['wss://delayed.example/'],
+        'recipient',
+      )
+      .finally(() => {
+        settled = true;
+      });
 
+    await vi.advanceTimersByTimeAsync(2999);
+    expect(settled).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    const result = await pending;
+
+    expect(delayedRelay.publish).toHaveBeenCalledOnce();
     expect(result.error).toBeNull();
     expect(result.relayStatuses).toEqual([
       expect.objectContaining({
@@ -343,6 +355,7 @@ describe('relayPublishRuntime', () => {
   });
 
   it('times out hung relays instead of blocking the publish path', async () => {
+    vi.useFakeTimers();
     const { runtime } = createRuntime();
     const slowRelay = {
       status: NostrRelayStatus.CONNECTED,
@@ -353,28 +366,69 @@ describe('relayPublishRuntime', () => {
       relays: new Set([slowRelay]),
     } as never);
 
-    const startedAt = Date.now();
-    const result = await runtime.publishEventWithRelayStatuses(
-      {
-        ndk: {},
-        sig: 'signature',
-        sign: vi.fn(),
-      } as never,
-      ['wss://slow.example/'],
-      'self',
-    );
-    const elapsedMs = Date.now() - startedAt;
+    let settled = false;
+    const pending = runtime
+      .publishEventWithRelayStatuses(
+        {
+          ndk: {},
+          sig: 'signature',
+          sign: vi.fn(),
+        } as never,
+        ['wss://slow.example/'],
+        'self',
+      )
+      .finally(() => {
+        settled = true;
+      });
 
-    expect(elapsedMs).toBeGreaterThanOrEqual(RELAY_PUBLISH_TIMEOUT_MS);
-    expect(elapsedMs).toBeLessThan(RELAY_PUBLISH_TIMEOUT_MS + 400);
+    await vi.advanceTimersByTimeAsync(4999);
+    expect(settled).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    const result = await pending;
+
+    expect(slowRelay.publish).toHaveBeenCalledOnce();
     expect(result.error).toBeInstanceOf(Error);
     expect(result.relayStatuses).toEqual([
       expect.objectContaining({
         relay_url: 'wss://slow.example/',
         status: 'failed',
-        detail: `Publish timeout after ${RELAY_PUBLISH_TIMEOUT_MS}ms`,
+        detail: 'No acknowledgement; delivery unknown.',
       }),
     ]);
+  });
+
+  it('describes the transport acknowledgement timeout as unknown delivery', async () => {
+    vi.useFakeTimers();
+    const { runtime } = createRuntime();
+    const relay = {
+      status: NostrRelayStatus.CONNECTED,
+      url: 'wss://timeout.example/',
+      publish: vi.fn(
+        () =>
+          new Promise<boolean>((_resolve, reject) => {
+            setTimeout(() => reject(new Error('publish timed out')), 4400);
+          }),
+      ),
+    };
+    vi.spyOn(NostrRelaySet, 'fromRelayUrls').mockReturnValue({ relays: new Set([relay]) } as never);
+
+    const pending = runtime.publishEventWithRelayStatuses(
+      { sig: 'signature' } as never,
+      [relay.url],
+      'recipient',
+    );
+    await vi.advanceTimersByTimeAsync(4400);
+    const result = await pending;
+
+    expect(result.error).toBeInstanceOf(Error);
+    expect(result.relayStatuses).toEqual([
+      expect.objectContaining({
+        relay_url: relay.url,
+        status: 'failed',
+        detail: 'No acknowledgement; delivery unknown.',
+      }),
+    ]);
+    expect(relay.publish).toHaveBeenCalledOnce();
   });
 
   it('does not let publishing initiate a connection to a disconnected relay', async () => {

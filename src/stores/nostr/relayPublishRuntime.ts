@@ -30,6 +30,8 @@ import type {
 import type { MessageRelayStatus } from '#src/types/chat.ts';
 import { RecordedMessageDeliveryError } from '#src/utils/messageRelayStatus.ts';
 
+const PUBLISH_ACK_TIMEOUT_DETAIL = 'No acknowledgement; delivery unknown.';
+
 interface RelayPublishRuntimeDeps {
   prepareOutgoingPrivateMessage: (
     rumor: ClientEvent,
@@ -270,9 +272,10 @@ export function createRelayPublishRuntime({
             }
 
             if (normalizedRelayUrl && !publishedRelayUrls.has(normalizedRelayUrl)) {
+              const detail = error instanceof Error ? error.message : String(error);
               errorsByRelayUrl.set(
                 normalizedRelayUrl,
-                error instanceof Error ? error.message : String(error),
+                detail === 'publish timed out' ? PUBLISH_ACK_TIMEOUT_DETAIL : detail,
               );
             }
           })
@@ -300,7 +303,7 @@ export function createRelayPublishRuntime({
         !publishedRelayUrls.has(relayUrl) &&
         !errorsByRelayUrl.has(relayUrl)
       ) {
-        errorsByRelayUrl.set(relayUrl, `Publish timeout after ${RELAY_PUBLISH_TIMEOUT_MS}ms`);
+        errorsByRelayUrl.set(relayUrl, PUBLISH_ACK_TIMEOUT_DETAIL);
       }
     }
 

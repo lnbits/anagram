@@ -56,7 +56,10 @@ test('public group invitations reuse call buttons in DMs and private groups and 
       await runtime.update({ name: room.name, about: room.about, picture }, room.event.id!);
     }, picture);
     const target = new URL(alice.page.url()).pathname;
-    const direct = `http://127.0.0.1:5173${target}`;
+    const localOrigin = new URL(bob.page.url()).origin;
+    const external = new URL(target, localOrigin);
+    external.port = external.port === '5173' ? '5187' : '5173';
+    const direct = external.href;
     const shared = `https://anagram.chat/join/chat.html#${target}`;
     await alice.page.getByRole('button', { name: 'chats', exact: true }).click();
     await establishAcceptedDirectChat(alice, bob);
@@ -74,7 +77,7 @@ test('public group invitations reuse call buttons in DMs and private groups and 
     await expect(bob.page.getByRole('button', { name: 'Public group settings' })).toContainText(
       'Invitation lounge',
     );
-    expect(new URL(bob.page.url()).port).not.toBe('5173');
+    expect(new URL(bob.page.url()).origin).toBe(localOrigin);
 
     const group = await createGroup(alice.page, {
       name: 'Invitation test group',

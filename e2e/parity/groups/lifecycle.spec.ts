@@ -273,10 +273,13 @@ test('new groups use verified recovery relays when another account relay is unav
     relayUrls: [E2E_RELAY_URL],
   });
   try {
+    // Exercise the real unavailable-relay connection and acknowledgement deadlines.
+    test.slow();
     await pauseRelayService('relay-two');
     const group = await createGroup(alice.page, {
       name: `Available relay group ${Date.now()}`,
       about: 'Creation with an unavailable candidate relay',
+      saveTimeout: 45_000,
     });
     const selected = await alice.page.evaluate(async (group) => {
       const { useNostrStore } = await import('/src/stores/nostrStore.svelte.ts');

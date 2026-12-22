@@ -89,11 +89,31 @@ test('saved state restores once, healthy resume is quiet, and an immediate DM pa
         fresh.frames.filter((frame) => frame.command === 'EVENT' && frame.kind !== 30078),
       ).toHaveLength(0);
       expect(fresh.duplicateActiveSignatures).toBe(0);
-      expect(fresh.maxConcurrentConnections).toBe(1);
+      // NIP-42 authentication is per socket. The restored group epoch has
+      // its own signer, while all personal reads must share one connection.
+      const inboxes = fresh.frames.filter(
+        (frame) => frame.command === 'REQ' && frame.subscriptionName === 'private-messages-live',
+      );
+      const recipients = inboxes.flatMap(
+        (frame) =>
+          frame.filters?.flatMap((filter) => (filter['#p'] as string[] | undefined) ?? []) ?? [],
+      );
+      expect(recipients).toContain(restored.session.publicKey);
+      expect(new Set(recipients).size).toBe(2);
+      expect(new Set(inboxes.map((frame) => frame.connectionId)).size).toBe(2);
+      expect(fresh.maxConcurrentConnections).toBe(2);
       expect(fresh.rateLimitRejections).toBe(0);
     }
 
     await restored.page.evaluate(async () => window.__appE2E__?.waitForHistoryRestore());
+    // Profile hydration can finish after message history. Start measuring
+    // resume only once startup traffic has settled.
+    await expect
+      .poll(() => {
+        const last = proxy.trafficSnapshot().frames.at(-1);
+        return last ? Date.now() - last.at : 0;
+      })
+      .toBeGreaterThan(1000);
     const complete = proxy.trafficSnapshot();
     console.log('RELAY_TRAFFIC complete-history', counts(complete));
     await info.attach('complete-history-traffic', {

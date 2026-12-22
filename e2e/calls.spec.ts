@@ -1,6 +1,26 @@
 import { finishOnboarding } from './auth-helpers';
 import { test, expect, chromium, type Page } from '@playwright/test';
 import { generateSecretKey, getPublicKey, nip19 } from 'nostr-tools';
+async function expectPlayingAudio(page: Page) {
+  await expect
+    .poll(() =>
+      page
+        .locator('audio')
+        .evaluateAll((elements) =>
+          elements.some(
+            (element) =>
+              !element.paused &&
+              element.readyState >= 2 &&
+              element.currentTime > 0 &&
+              (element.srcObject instanceof MediaStream
+                ? element.srcObject.getAudioTracks().some((track) => track.readyState === 'live')
+                : element.buffered.length > 0),
+          ),
+        ),
+    )
+    .toBe(true);
+}
+
 test('live Iroh audio, video and group room connect two generated accounts', async ({
   baseURL,
 }) => {
@@ -120,21 +140,7 @@ test('live Iroh audio, video and group room connect two generated accounts', asy
         { timeout: 35000 },
       )
       .toBe('active');
-    await expect
-      .poll(
-        async () =>
-          b.locator('audio').evaluateAll((elements) =>
-            elements.map((element) => ({
-              buffered: element.buffered.length > 0,
-              ready: element.readyState,
-              src: Boolean(element.getAttribute('src')),
-              paused: element.paused,
-              error: element.error?.message,
-            })),
-          ),
-        { timeout: 15000 },
-      )
-      .toContainEqual(expect.objectContaining({ buffered: true }));
+    await expectPlayingAudio(b);
     await a.getByTestId('call-camera').click();
     await expect
       .poll(
@@ -202,15 +208,7 @@ test('live Iroh audio, video and group room connect two generated accounts', asy
         { timeout: 25000 },
       )
       .toBe(1);
-    await expect
-      .poll(
-        async () =>
-          b
-            .locator('audio')
-            .evaluateAll((elements) => elements.some((element) => element.buffered.length > 0)),
-        { timeout: 15000 },
-      )
-      .toBe(true);
+    await expectPlayingAudio(b);
     await a.getByTestId('room-invite').click();
     await expect(a.getByTestId('room-link-hidden')).toBeVisible();
     await expect(a.getByTestId('room-link')).toHaveCount(0);

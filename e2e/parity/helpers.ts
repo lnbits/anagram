@@ -326,7 +326,10 @@ export async function waitForDeletedMessageState(page: Page, text: string, _opti
   await expect(page.getByRole('button', { name: 'View Deleted Message' })).toHaveCount(0);
   await expect(page.getByTestId('message-deleted').first()).toHaveText('Message deleted');
 }
-export async function createGroup(page: Page, options: { name: string; about: string }) {
+export async function createGroup(
+  page: Page,
+  options: { name: string; about: string; saveTimeout?: number },
+) {
   await page.getByRole('button', { name: 'Chat options' }).click();
   await page.getByRole('button', { name: 'New private group' }).click();
   await page.getByRole('button', { name: 'Generate new group', exact: true }).click();
@@ -340,7 +343,9 @@ export async function createGroup(page: Page, options: { name: string; about: st
   await openGroupContact(page, group);
   await page.getByLabel('Description', { exact: true }).fill(options.about);
   await page.getByRole('button', { name: 'Save group profile', exact: true }).click();
-  await expect(page.getByTestId('group-details').getByRole('status')).toHaveText('Saved');
+  await expect(page.getByTestId('group-details').getByRole('status')).toHaveText('Saved', {
+    timeout: options.saveTimeout,
+  });
   return group;
 }
 export async function openGroupContact(page: Page, publicKey: string) {
@@ -694,11 +699,14 @@ export async function forwardMessage(page: Page, text: string, name: string, _op
   await expect(page.getByRole('dialog')).toBeHidden();
 }
 
+export async function readRecoveryWords(page: Page) {
+  const words = page.getByRole('list', { name: 'Recovery words' }).locator('strong');
+  await expect(words).toHaveCount(12);
+  return words.allTextContents();
+}
+
 export async function confirmGroupBackup(page: Page) {
-  const words = await page
-    .getByRole('list', { name: 'Recovery words' })
-    .locator('strong')
-    .allTextContents();
+  const words = await readRecoveryWords(page);
   await page
     .getByRole('checkbox', { name: 'I have saved my recovery words somewhere safe' })
     .check();

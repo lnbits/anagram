@@ -135,7 +135,7 @@ describe('private contact list runtime', () => {
         buildPrivateContactListTags: vi.fn(() => []),
         buildSubscriptionEventDetails: vi.fn(() => ({})),
         buildSubscriptionRelayDetails: vi.fn(() => ({})),
-        chatStore: { init: vi.fn(async () => {}) },
+        chatStore: { init: vi.fn(async () => {}), isRequestChat: () => false },
         completeStartupStep,
         createStartupBatchTracker: vi.fn(() => ({
           beginItem: vi.fn(),
@@ -333,7 +333,7 @@ describe('private contact list runtime', () => {
       buildPrivateContactListTags,
       buildSubscriptionEventDetails: vi.fn(() => ({})),
       buildSubscriptionRelayDetails: vi.fn(() => ({})),
-      chatStore: { init: vi.fn(async () => {}) },
+      chatStore: { init: vi.fn(async () => {}), isRequestChat: () => false },
       completeStartupStep: vi.fn(),
       createStartupBatchTracker: vi.fn(() => ({
         beginItem: vi.fn(),

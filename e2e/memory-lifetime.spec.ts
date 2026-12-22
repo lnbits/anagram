@@ -13,6 +13,7 @@ import {
 
 // Playwright tracing itself retains DOM snapshots; exclude it from heap measurements.
 test.use({ trace: 'off' });
+const maxWindow = 500; // MESSAGE_WINDOW_SIZE in messageStore
 
 test('message rendering, profile discovery and repeated navigation settle after collection', async ({
   browser,
@@ -38,7 +39,7 @@ test('message rendering, profile discovery and repeated navigation settle after 
     };
   }
   function expectSettled(baseline: (typeof samples)[number], last: (typeof samples)[number]) {
-    expect(last.messages).toBeLessThanOrEqual(300);
+    expect(last.messages).toBeLessThanOrEqual(maxWindow);
     expect(last.nodes).toBeLessThanOrEqual(baseline.nodes + 200);
     expect(last.listeners).toBeLessThanOrEqual(baseline.listeners + 20);
     expect(last.heap).toBeLessThan(baseline.heap + 6 * 1024 * 1024);
@@ -56,6 +57,10 @@ test('message rendering, profile discovery and repeated navigation settle after 
     }, peer);
     for (let round = 0; round < 8; round++) {
       await navigateToChat(page, peer);
+      if (round)
+        await expect(page.getByTestId('message-bubble').last()).toContainText(
+          `Memory message ${round * 320 - 1}`,
+        );
       await page.evaluate(
         async ({ peer, round }) => {
           const { chatDataService } = await import('/src/services/chatDataService.ts');
@@ -84,7 +89,7 @@ test('message rendering, profile discovery and repeated navigation settle after 
       await expect(page.getByTestId('message-bubble').last()).toContainText(
         `Memory message ${round * 320 + 319}`,
       );
-      expect(await page.getByTestId('message-bubble').count()).toBeLessThanOrEqual(300);
+      expect(await page.getByTestId('message-bubble').count()).toBeLessThanOrEqual(maxWindow);
       // Repeated mounting must release the prior UI's observers/listeners.
       await navigateInApp(page, '/settings/profile');
       await expect(page.getByTestId('chat-thread')).toHaveCount(0);
@@ -250,7 +255,7 @@ test('large history paging and encrypted arrivals stay responsive while composin
     for (let pageIndex = 0; pageIndex < 8; pageIndex++) {
       await page.getByTestId('thread-load-older').click();
       await expect(page.getByTestId('thread-load-older')).toBeEnabled();
-      expect(await page.getByTestId('message-bubble').count()).toBeLessThanOrEqual(300);
+      expect(await page.getByTestId('message-bubble').count()).toBeLessThanOrEqual(maxWindow);
     }
     samples.push(await resources.sample('20,000-message history: open and page eight times'));
     const receiving = page.evaluate(

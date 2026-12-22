@@ -60,14 +60,6 @@ async function switchCamera(page: Page, remote: Locator, scope: 'call' | 'room')
 }
 
 async function expectAudible(page: Page, selector = '[data-testid="call-remote-audio"]') {
-  // Speaker monitoring may open another capture of this media element. Chromium
-  // can leave an older capture silent, so each assertion obtains a fresh sample.
-  await page.evaluate(async () => {
-    const scope = window as unknown as { callAudioTest?: { context: AudioContext } };
-    const previous = scope.callAudioTest;
-    scope.callAudioTest = undefined;
-    if (previous && previous.context.state !== 'closed') await previous.context.close();
-  });
   await expect
     .poll(
       () =>
@@ -107,7 +99,11 @@ async function expectAudible(page: Page, selector = '[data-testid="call-remote-a
           await scope.callAudioTest.context.resume();
           const samples = new Float32Array(2048);
           scope.callAudioTest.analyser.getFloatTimeDomainData(samples);
-          return samples.some((value) => Math.abs(value) > 0.003);
+          if (!samples.some((value) => Math.abs(value) > 0.003)) return false;
+          // Release the probe before the app starts its own speaker meter.
+          await scope.callAudioTest.context.close();
+          scope.callAudioTest = undefined;
+          return true;
         }, selector),
       { timeout: 15_000 },
     )
@@ -308,15 +304,6 @@ test('video and audio calls carry real media over Iroh, support mute and survive
     await expect(bob.page.locator('[data-testid="message-bubble"]')).toHaveCount(beforeBob + 2);
     expect(publicAddressRequests).toEqual([]);
     expect(selectedRelaySockets.length).toBeGreaterThan(0);
-    // Audio capture in the assertion is test-owned. Close it before checking
-    // that real call teardown leaves the app idle, including after redial.
-    for (const user of [alice, bob]) {
-      await user.page.evaluate(async () => {
-        const scope = window as unknown as { callAudioTest?: { context: AudioContext } };
-        await scope.callAudioTest?.context.close();
-        delete scope.callAudioTest;
-      });
-    }
     await alice.page.waitForTimeout(1500);
     const monitor = await monitorResources(alice.page);
     try {
@@ -828,6 +815,7 @@ test('three users join a shared call link, exchange Iroh media, share screens an
         return badge.width < 32 && badge.left - rect.left < 10 && rect.bottom - badge.bottom < 10;
       }),
     ).toBe(true);
+    await bob.page.bringToFront();
     await bob.page.getByTestId('room-view-toggle').click();
     await expect(bob.page.locator('.room-grid')).toHaveClass(/room-grid--speaker/);
     await bob.page.getByTestId('room-max-fill').click();
@@ -899,7 +887,9 @@ test('three users join a shared call link, exchange Iroh media, share screens an
         )
         .toBe(true);
     }
+    await bob.page.getByTestId('room-more').click();
     await bob.page.getByTestId('room-max-fill').click();
+    await bob.page.getByTestId('room-more').click();
     for (const size of [
       { width: 1440, height: 900 },
       { width: 390, height: 844 },

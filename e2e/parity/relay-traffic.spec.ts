@@ -44,7 +44,12 @@ test('saved state restores once, healthy resume is quiet, and an immediate DM pa
     displayName: 'Traffic Alice',
   };
   const bobAccount = { privateKey: randomBytes(32).toString('hex'), displayName: 'Traffic Bob' };
-  const alice = await bootstrapUser(browser, aliceAccount, { relayUrls: [proxy.relayUrl] });
+  // The local relay has no starter bot profile. Its independent retry timer
+  // would otherwise produce REQ/CLOSE frames during the resume measurement.
+  const alice = await bootstrapUser(browser, aliceAccount, {
+    relayUrls: [proxy.relayUrl],
+    establishedAccount: true,
+  });
   const bob = await bootstrapUser(browser, bobAccount, { relayUrls: [proxy.relayUrl] });
   let restored: Awaited<ReturnType<typeof bootstrapUser>> | undefined;
   try {
@@ -62,6 +67,7 @@ test('saved state restores once, healthy resume is quiet, and an immediate DM pa
     restored = await bootstrapUser(browser, aliceAccount, {
       relayUrls: [proxy.relayUrl],
       passiveRestore: true,
+      establishedAccount: true,
     });
     await expect
       .poll(async () =>

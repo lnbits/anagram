@@ -77,18 +77,31 @@ test('message rendering, profile discovery and repeated navigation settle after 
             });
             if (row) await store.upsertPersistedMessage(row);
           }
-          for (let n = 0; n < 6000; n++)
+          // Deliver profile discovery in batches so the test driver itself
+          // doesn't block the main thread with 6,000 synchronous updates.
+          for (let n = 0; n < 6000; n++) {
+            if (n % 500 === 0) await new Promise((resolve) => setTimeout(resolve, 0));
             rememberPublicProfile(
               (1 + round * 6000 + n).toString(16).padStart(64, '0'),
               { name: `Public profile ${round}-${n}` },
               1,
             );
+          }
         },
         { peer, round },
       );
-      await expect(page.getByTestId('message-bubble').last()).toContainText(
-        `Memory message ${round * 320 + 319}`,
-      );
+      // A history refresh can anchor the thread on an earlier page during
+      // the burst. Follow the newer-page control until the tail is rendered.
+      const newer = page.getByTestId('thread-load-newer');
+      await expect
+        .poll(
+          async () => {
+            if (await newer.isVisible()) await newer.click();
+            return page.getByTestId('message-bubble').last().textContent();
+          },
+          { intervals: [100, 200, 300] },
+        )
+        .toContain(`Memory message ${round * 320 + 319}`);
       expect(await page.getByTestId('message-bubble').count()).toBeLessThanOrEqual(maxWindow);
       // Repeated mounting must release the prior UI's observers/listeners.
       await navigateInApp(page, '/settings/profile');

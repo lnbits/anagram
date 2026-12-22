@@ -38,7 +38,12 @@ export async function waitForAppBridge(page: Page) {
 export async function bootstrapUser(
   browser: Browser,
   account: TestAccount,
-  options: { relayUrls?: string[]; passiveRestore?: boolean; callMedia?: boolean } = {},
+  options: {
+    relayUrls?: string[];
+    passiveRestore?: boolean;
+    callMedia?: boolean;
+    establishedAccount?: boolean;
+  } = {},
 ): Promise<BootstrappedUser> {
   const context = await browser.newContext(
     options.callMedia ? { permissions: ['microphone', 'camera'], ignoreHTTPSErrors: true } : {},
@@ -57,7 +62,14 @@ export async function bootstrapUser(
       localStorage.setItem('nip65_relays', entries);
     }
   }, relayUrls);
+  const key = Uint8Array.from(Buffer.from(account.privateKey, 'hex'));
+  const publicKey = getPublicKey(key);
   await page.goto('/');
+  if (options.establishedAccount)
+    await page.evaluate(
+      (id) => localStorage.setItem(`anagram-starter-self-chat:${id}`, '1'),
+      publicKey,
+    );
   await page.getByTestId('auth-open-key-button').click();
   await page.getByTestId('auth-private-key-input').fill(account.privateKey);
   await page.getByTestId('auth-login-button').click();
@@ -75,8 +87,6 @@ export async function bootstrapUser(
       },
       { name: account.displayName, relayUrls },
     );
-  const key = Uint8Array.from(Buffer.from(account.privateKey, 'hex'));
-  const publicKey = getPublicKey(key);
   return {
     page,
     context,

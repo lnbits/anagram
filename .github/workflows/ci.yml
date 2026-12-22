@@ -106,7 +106,117 @@ jobs:
           if-no-files-found: ignore
           overwrite: true
           retention-days: 7
+  pr-browser-tests:
+    if: github.event_name == 'pull_request'
+    name: Browser tests (${{ matrix.shard }}/6)
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+          cache: npm
+      - run: npm ci
+      - name: Prepare browser audio
+        run: |
+          bash scripts/native-calls/browser-dependencies.sh chromium
+          pulseaudio --start --exit-idle-time=-1
+          pactl load-module module-null-sink sink_name=call_tests rate=48000 channels=2
+          pactl set-default-sink call_tests
+      # The memory and PWA configs have their own test discovery. Live calls
+      # are run separately with a dedicated relay and development server.
+      - run: npm run test:e2e:local -- --shard=${{ matrix.shard }}/6
+        env:
+          ANAGRAM_PERF_TEST: '1'
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: browser-failures-${{ matrix.shard }}
+          path: test-results/
+          if-no-files-found: ignore
+          retention-days: 7
+  pr-memory-tests:
+    if: github.event_name == 'pull_request'
+    name: Memory lifetime
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+          cache: npm
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium
+      - run: npm run test:e2e:memory
+  pr-live-calls:
+    if: github.event_name == 'pull_request'
+    name: Live calls (${{ matrix.target }})
+    needs: web-build
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [local, pwa]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+          cache: npm
+      - run: npm ci
+      - name: Prepare browser audio
+        run: |
+          bash scripts/native-calls/browser-dependencies.sh chromium
+          pulseaudio --start --exit-idle-time=-1
+          pactl load-module module-null-sink sink_name=call_tests rate=48000 channels=2
+          pactl set-default-sink call_tests
+      - uses: ./.github/actions/setup-call-relay
+        if: matrix.target == 'local'
+        with:
+          image: ubuntu-24.04
+      - name: Run calls through the local Iroh relay
+        if: matrix.target == 'local'
+        env:
+          ANAGRAM_LIVE_CALL_TEST: '1'
+        run: |
+          config="$RUNNER_TEMP/relay.toml"
+          printf '%s\n' 'http_bind_addr = "127.0.0.1:7003"' 'enable_quic_addr_discovery = false' > "$config"
+          iroh-relay --dev --config-path "$config" &
+          relay=$!
+          trap 'kill "$relay" || true' EXIT
+          curl --retry 20 --retry-delay 1 --retry-connrefused -sS -o /dev/null http://127.0.0.1:7003/
+          npm run test:e2e:local -- e2e/calls.spec.ts e2e/parity/calls.spec.ts e2e/call-resilience.spec.ts
+      - uses: actions/download-artifact@v4
+        if: matrix.target == 'pwa'
+        with:
+          name: web-build
+          path: build/
+      - name: Run production calls with Chromium and Firefox
+        if: matrix.target == 'pwa'
+        env:
+          ANAGRAM_LIVE_CALL_TEST: '1'
+        run: |
+          bash scripts/native-calls/browser-dependencies.sh firefox
+          npm run test:e2e:pwa -- e2e/pwa/calls.spec.ts
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: live-call-failures-${{ matrix.target }}
+          path: |
+            test-results/
+            .artifacts/pwa-results/
+          include-hidden-files: true
+          if-no-files-found: ignore
+          retention-days: 7
   messaging-tests:
+    if: github.event_name != 'pull_request'
     name: Messaging tests
     runs-on: ubuntu-24.04
     steps:
@@ -128,6 +238,7 @@ jobs:
           overwrite: true
           retention-days: 7
   recovery-security-tests:
+    if: github.event_name != 'pull_request'
     name: Recovery and security tests
     runs-on: ubuntu-24.04
     steps:

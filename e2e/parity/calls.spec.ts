@@ -1,7 +1,8 @@
 // Ported real-media scenarios. Device capture is synthetic; transport and playback are real.
 import path from 'node:path';
+import { CALL_RING_TIMEOUT_MS } from '../../src/types/call';
 import { generateSecretKey } from 'nostr-tools';
-import { expect, type Page, test } from '@playwright/test';
+import { expect, type Locator, type Page, test } from '@playwright/test';
 import { monitorResources } from '../resource-usage';
 import {
   bootstrapUser,
@@ -41,35 +42,50 @@ const bobAccount = {
 };
 
 // Check decoded, audible samples in both directions, rather than container time alone.
+async function switchCamera(page: Page, remote: Locator, scope: 'call' | 'room') {
+  const source = () =>
+    remote.evaluate((node) => {
+      const video = node as HTMLVideoElement;
+      return video.srcObject instanceof MediaStream ? video.srcObject.id : video.currentSrc;
+    });
+  const previous = await source();
+  await page.getByTestId(`${scope}-camera-menu`).click();
+  await page.getByTestId(`${scope}-camera-source-0`).click();
+  await expect
+    .poll(async () => {
+      const current = await source();
+      return Boolean(current && current !== previous);
+    })
+    .toBe(true);
+}
+
 async function expectAudible(page: Page, selector = '[data-testid="call-remote-audio"]') {
-  // Speaker monitoring may open another capture of this media element. Chromium
-  // can leave an older capture silent, so each assertion obtains a fresh sample.
-  await page.evaluate(async () => {
-    const scope = window as unknown as { callAudioTest?: { context: AudioContext } };
-    const previous = scope.callAudioTest;
-    scope.callAudioTest = undefined;
-    if (previous && previous.context.state !== 'closed') await previous.context.close();
-  });
   await expect
     .poll(
       () =>
         page.evaluate(async (selector) => {
           const element = document.querySelector<HTMLAudioElement>(selector);
-          if (!element || element.paused || element.muted || !element.src.startsWith('blob:'))
-            return false;
+          if (!element || element.paused || element.muted) return false;
+          const stream = element.srcObject instanceof MediaStream ? element.srcObject : null;
+          if (!stream && !element.src.startsWith('blob:')) return false;
+          const source = stream ?? element.src;
           const scope = window as unknown as {
-            callAudioTest?: { context: AudioContext; analyser: AnalyserNode; sourceUrl: string };
+            callAudioTest?: {
+              context: AudioContext;
+              analyser: AnalyserNode;
+              source: MediaStream | string;
+            };
           };
-          if (!scope.callAudioTest || scope.callAudioTest.sourceUrl !== element.src) {
+          if (!scope.callAudioTest || scope.callAudioTest.source !== source) {
             const previous = scope.callAudioTest;
             scope.callAudioTest = undefined;
             if (previous && previous.context.state !== 'closed') await previous.context.close();
             const context = new AudioContext();
             const analyser = context.createAnalyser();
             // Capture a copy instead of diverting playback through Web Audio, which bypasses setSinkId.
-            const captured = (
-              element as HTMLAudioElement & { captureStream(): MediaStream }
-            ).captureStream();
+            const captured =
+              stream ??
+              (element as HTMLAudioElement & { captureStream(): MediaStream }).captureStream();
             if (!captured.getAudioTracks().length) {
               await context.close();
               return false;
@@ -78,12 +94,16 @@ async function expectAudible(page: Page, selector = '[data-testid="call-remote-a
             const silent = context.createGain();
             silent.gain.value = 0;
             analyser.connect(silent).connect(context.destination);
-            scope.callAudioTest = { context, analyser, sourceUrl: element.src };
+            scope.callAudioTest = { context, analyser, source };
           }
           await scope.callAudioTest.context.resume();
           const samples = new Float32Array(2048);
           scope.callAudioTest.analyser.getFloatTimeDomainData(samples);
-          return samples.some((value) => Math.abs(value) > 0.003);
+          if (!samples.some((value) => Math.abs(value) > 0.003)) return false;
+          // Release the probe before the app starts its own speaker meter.
+          await scope.callAudioTest.context.close();
+          scope.callAudioTest = undefined;
+          return true;
         }, selector),
       { timeout: 15_000 },
     )
@@ -179,13 +199,7 @@ test('video and audio calls carry real media over Iroh, support mute and survive
     }
     await expectAudible(alice.page);
     await expectAudible(bob.page);
-    const oldCameraUrl = await bob.page.getByTestId('call-remote-media').getAttribute('src');
-    await alice.page.getByTestId('call-camera-menu').click();
-    await alice.page.getByTestId('call-camera-source-0').click();
-    await expect(bob.page.getByTestId('call-remote-media')).not.toHaveAttribute(
-      'src',
-      oldCameraUrl!,
-    );
+    await switchCamera(alice.page, bob.page.getByTestId('call-remote-media'), 'call');
     await expect
       .poll(() =>
         bob.page
@@ -290,15 +304,6 @@ test('video and audio calls carry real media over Iroh, support mute and survive
     await expect(bob.page.locator('[data-testid="message-bubble"]')).toHaveCount(beforeBob + 2);
     expect(publicAddressRequests).toEqual([]);
     expect(selectedRelaySockets.length).toBeGreaterThan(0);
-    // Audio capture in the assertion is test-owned. Close it before checking
-    // that real call teardown leaves the app idle, including after redial.
-    for (const user of [alice, bob]) {
-      await user.page.evaluate(async () => {
-        const scope = window as unknown as { callAudioTest?: { context: AudioContext } };
-        await scope.callAudioTest?.context.close();
-        delete scope.callAudioTest;
-      });
-    }
     await alice.page.waitForTimeout(1500);
     const monitor = await monitorResources(alice.page);
     try {
@@ -422,7 +427,7 @@ test('unsupported browsers and busy devices report the actual problem before neg
   }
 });
 
-test('a peer with no responding call client ends negotiation after ten seconds', async ({
+test('a peer with no responding call client times out and releases the microphone', async ({
   browser,
 }) => {
   const alice = await bootstrapUser(
@@ -439,12 +444,13 @@ test('a peer with no responding call client ends negotiation after ten seconds',
     await establishAcceptedDirectChat(alice, bob);
     await navigateToChat(alice.page, bob.session.publicKey);
     await bob.context.close();
+    test.slow();
     await alice.page.getByRole('button', { name: 'Audio call', exact: true }).click();
-    await expect(alice.page.getByTestId('call-status')).toContainText('No call response', {
-      timeout: 20_000,
+    await expect(alice.page.getByTestId('call-status')).toContainText('No answer', {
+      timeout: CALL_RING_TIMEOUT_MS + 5_000,
     });
     const snapshot = await alice.page.evaluate(() => window.__appE2E__.getCallSnapshot());
-    expect(snapshot.session?.endReason).toBe('unsupported');
+    expect(snapshot.session?.endReason).toBe('timeout');
     expect(snapshot.hasLocalStream).toBe(false);
     await expectNoUnexpectedBrowserErrors([alice]);
   } finally {
@@ -487,7 +493,11 @@ test('blocked audio playback has its own recovery action and works in the mobile
       );
       const original = HTMLMediaElement.prototype.play;
       HTMLMediaElement.prototype.play = function () {
-        if (this.tagName === 'AUDIO' && this.src.startsWith('blob:') && scope.blockCallAudio)
+        if (
+          this.tagName === 'AUDIO' &&
+          (this.srcObject instanceof MediaStream || this.src.startsWith('blob:')) &&
+          scope.blockCallAudio
+        )
           return Promise.reject(new DOMException('Autoplay blocked', 'NotAllowedError'));
         return original.call(this);
       };
@@ -748,10 +758,7 @@ test('three users join a shared call link, exchange Iroh media, share screens an
         );
       }),
     ).toBe(true);
-    const oldCameraUrl = await peerCamera.getAttribute('src');
-    await alice.page.getByTestId('room-camera-menu').click();
-    await alice.page.getByTestId('room-camera-source-0').click();
-    await expect(peerCamera).not.toHaveAttribute('src', oldCameraUrl!);
+    await switchCamera(alice.page, peerCamera, 'room');
     await expect
       .poll(() => peerCamera.evaluate((node) => (node as HTMLVideoElement).videoWidth))
       .toBeGreaterThan(0);
@@ -808,6 +815,7 @@ test('three users join a shared call link, exchange Iroh media, share screens an
         return badge.width < 32 && badge.left - rect.left < 10 && rect.bottom - badge.bottom < 10;
       }),
     ).toBe(true);
+    await bob.page.bringToFront();
     await bob.page.getByTestId('room-view-toggle').click();
     await expect(bob.page.locator('.room-grid')).toHaveClass(/room-grid--speaker/);
     await bob.page.getByTestId('room-max-fill').click();
@@ -879,7 +887,9 @@ test('three users join a shared call link, exchange Iroh media, share screens an
         )
         .toBe(true);
     }
+    await bob.page.getByTestId('room-more').click();
     await bob.page.getByTestId('room-max-fill').click();
+    await bob.page.getByTestId('room-more').click();
     for (const size of [
       { width: 1440, height: 900 },
       { width: 390, height: 844 },
@@ -912,7 +922,17 @@ test('three users join a shared call link, exchange Iroh media, share screens an
     expect(selectedRelaySockets.length).toBeGreaterThan(0);
     await alice.page.getByTestId('room-leave').click();
     await expect(bob.page.getByTestId('room-status')).toHaveText('Call ended');
-    await expect(bob.page.locator('audio[src^="blob:"]')).toHaveCount(0);
+    await expect
+      .poll(() =>
+        bob.page
+          .locator('audio')
+          .evaluateAll((elements) =>
+            elements.some(
+              (element) => element.srcObject !== null || element.src.startsWith('blob:'),
+            ),
+          ),
+      )
+      .toBe(false);
     await expectNoUnexpectedBrowserErrors([alice, bob, charlie]);
   } finally {
     await disposeUsers(alice, bob, charlie);

@@ -42,7 +42,7 @@ interface PrivateContactListRuntimeDeps {
     event: Pick<ClientEvent, 'id' | 'kind' | 'created_at' | 'pubkey'>,
   ) => Record<string, unknown>;
   buildSubscriptionRelayDetails: (relayUrls: string[]) => Record<string, unknown>;
-  chatStore: { init: () => Promise<void> };
+  chatStore: { init: () => Promise<void>; isRequestChat: (key: string) => boolean };
   completeStartupStep: (stepId: 'private-contact-list') => void;
   createStartupBatchTracker: (
     stepId: 'private-contact-profiles' | 'private-contact-relays',
@@ -430,9 +430,11 @@ export function createPrivateContactListRuntime(state: PrivateContactListRuntime
 
       await ensureRelayConnections(relayUrls);
 
-      await contactsService.init();
+      await Promise.all([contactsService.init(), chatStore.init()]);
       const contacts = await contactsService.listContacts();
+      // Restoring this list accepts chats. A cached request profile is not consent.
       const pubkeys = contacts
+        .filter((contact) => !chatStore.isRequestChat(contact.public_key))
         .map((contact) => inputSanitizerService.normalizeHexKey(contact.public_key))
         .filter((pubkey): pubkey is string => Boolean(pubkey) && pubkey !== loggedInPubkeyHex);
       const user = await getLoggedInSignerUser();

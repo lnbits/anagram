@@ -1264,6 +1264,7 @@ export const useMessageStore = createStore('messageStore', () => {
     replyTo: MessageReplyPreview | null;
     additionalTags?: string[][];
     options: RelaySendOptions;
+    acceptRequestOnSend?: boolean;
     shouldSyncLiveMessage: boolean;
   }): Promise<Message | null> {
     const normalizedChatId = normalizeChatIdentifier(input.chatId);
@@ -1436,6 +1437,13 @@ export const useMessageStore = createStore('messageStore', () => {
 
     try {
       const nostrStore = await getNostrStore();
+      if (
+        input.acceptRequestOnSend &&
+        chat.type === 'user' &&
+        chatStore.isRequestChat(normalizedChatId)
+      ) {
+        await chatStore.acceptChat(normalizedChatId, { acceptedAt: liveMessage.sentAt });
+      }
       await nostrStore.ensureRespondedPubkeyIsContact(chat.public_key, chat.name);
     } catch (error) {
       console.warn('Failed to add responded pubkey to contacts', chat.public_key, error);
@@ -2075,6 +2083,7 @@ export const useMessageStore = createStore('messageStore', () => {
       chatId: normalizedChatId,
       text: cleanText,
       meta,
+      acceptRequestOnSend: chatStore.isRequestChat(normalizedChatId),
       replyTo,
       additionalTags: options.attachments
         ?.map(buildNip92ImetaTag)

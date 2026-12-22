@@ -133,11 +133,14 @@ for (const kind of ['private', 'public'] as const) {
         await previewPin('A useful group announcement');
       }
       await a.screenshot({ path: info.outputPath(`${kind}-pin-mobile.png`) });
-      // Editing and deleting the target update the card via the same message state.
-      await rows(a)
-        .filter({ hasText: 'A useful group announcement' })
-        .locator('.message-content')
-        .click({ button: 'right' });
+      // A scroll dismisses the action menu. Let the thread settle before right-clicking.
+      const reveal = async (text: string) => {
+        const content = rows(a).filter({ hasText: text }).locator('.message-content');
+        await content.scrollIntoViewIfNeeded();
+        await expect(content).toBeInViewport();
+        await content.click({ button: 'right' });
+      };
+      await reveal('A useful group announcement');
       await a.getByRole('menuitem', { name: 'Edit', exact: true }).click();
       await send('Updated group announcement');
       await expect(a.getByTestId('pinned-message')).toContainText('Updated group announcement');
@@ -149,10 +152,7 @@ for (const kind of ['private', 'public'] as const) {
         await expect(preview).not.toContainText('A useful group announcement');
         await preview.getByRole('button', { name: 'Close dialog' }).click();
       }
-      await rows(a)
-        .filter({ hasText: 'Updated group announcement' })
-        .locator('.message-content')
-        .click({ button: 'right' });
+      await reveal('Updated group announcement');
       await expect(a.getByRole('menuitem', { name: 'Unpin message', exact: true })).toBeVisible();
       await a.getByRole('menuitem', { name: 'Delete', exact: true }).click();
       await expect(a.getByTestId('pinned-message')).toContainText('Message deleted');

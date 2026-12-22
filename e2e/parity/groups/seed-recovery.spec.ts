@@ -4,6 +4,7 @@ import {
   TEST_ACCOUNTS,
   createGroup,
   confirmGroupBackup,
+  readRecoveryWords,
   disposeUsers,
   addGroupMemberAndPublish,
   openGroupContact,
@@ -30,10 +31,7 @@ test('twelve words restore old epochs and co-owner access on a fresh account', a
     });
     await owner.page.getByRole('tab', { name: 'Recovery', exact: true }).click();
     await owner.page.getByRole('button', { name: 'Show ownership backup' }).click();
-    const words = await owner.page
-      .getByRole('list', { name: 'Recovery words' })
-      .locator('strong')
-      .allTextContents();
+    const words = await readRecoveryWords(owner.page);
     expect(words).toHaveLength(12);
     await addGroupMemberAndPublish(owner.page, member.session.publicKey);
     await openRequests(member.page, { publicKey: group });
@@ -83,10 +81,7 @@ test('twelve words restore old epochs and co-owner access on a fresh account', a
       .getByRole('checkbox', { name: 'I have reviewed who should keep access' })
       .check();
     await recovered.page.getByRole('button', { name: 'Back up replacement group' }).click();
-    const replacementWords = await recovered.page
-      .getByRole('list', { name: 'Recovery words' })
-      .locator('strong')
-      .allTextContents();
+    const replacementWords = await readRecoveryWords(recovered.page);
     expect(replacementWords.join(' ')).not.toBe(words.join(' '));
     await confirmGroupBackup(recovered.page);
     await recovered.page
@@ -122,10 +117,7 @@ test('mobile group backup requires the saved words before creation and offers a 
     await user.page.getByRole('button', { name: 'Download private backup' }).click();
     const backupDownload = await download;
     expect(backupDownload.suggestedFilename()).toMatch(/^anagram-group-.*-PRIVATE.json$/);
-    const words = await user.page
-      .getByRole('list', { name: 'Recovery words' })
-      .locator('strong')
-      .allTextContents();
+    const words = await readRecoveryWords(user.page);
     await user.page
       .getByRole('checkbox', { name: 'I have saved my recovery words somewhere safe' })
       .check();

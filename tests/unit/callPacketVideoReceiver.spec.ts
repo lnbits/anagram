@@ -120,3 +120,11 @@ it('restarts decoding on a size-changing keyframe without carrying over queued o
     r.media.close();
   }
 });
+
+it('releases the stream when a decoder has already closed itself', () => {
+  const r = receiver();
+  Object.assign(r.decoder, { state: 'closed' });
+  r.media.close();
+  expect(r.decoder.close).not.toHaveBeenCalled();
+  expect(r.track.stop).toHaveBeenCalledOnce();
+});

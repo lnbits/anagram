@@ -286,7 +286,8 @@ export function createPacketVideoReceiver(onError: () => void): CallMediaReceive
       closed = true;
       pending.length = 0;
       decoder.ondequeue = null;
-      decoder.close();
+      // A fatal WebCodecs error closes the decoder before invoking onError.
+      if (decoder.state !== 'closed') decoder.close();
       handle.close();
     },
   };

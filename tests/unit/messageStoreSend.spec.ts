@@ -26,6 +26,8 @@ const serviceMocks = vi.hoisted(() => ({
     init: vi.fn().mockResolvedValue(undefined),
   },
   chatStore: {
+    isRequestChat: vi.fn(() => false),
+    acceptChat: vi.fn().mockResolvedValue(undefined),
     selectedChatId: null as string | null,
     setUnseenReactionCount: vi.fn(),
     updateChatPreview: vi.fn().mockResolvedValue(undefined),
@@ -118,6 +120,7 @@ describe('messageStore send', () => {
   beforeEach(() => {
     resetStores();
     vi.clearAllMocks();
+    serviceMocks.chatStore.isRequestChat.mockReturnValue(false);
     serviceMocks.relayStore.relays = ['wss://app.example'];
     serviceMocks.nostrStore.refreshContactByPublicKey.mockResolvedValue(undefined);
     serviceMocks.chatDataService.init.mockResolvedValue(undefined);
@@ -217,6 +220,18 @@ describe('messageStore send', () => {
       expect(serviceMocks.chatDataService.listLatestMessages).toHaveBeenCalledWith(CHAT_ID, 50);
     },
   );
+
+  it('accepts a pending chat only after a successful reply', async () => {
+    serviceMocks.chatStore.isRequestChat.mockReturnValue(true);
+    serviceMocks.nostrStore.sendDirectMessage.mockRejectedValueOnce(new Error('offline'));
+    const store = useMessageStore();
+    await expect(store.sendMessage(CHAT_ID, 'try')).rejects.toThrow('offline');
+    expect(serviceMocks.chatStore.acceptChat).not.toHaveBeenCalled();
+    await store.sendMessage(CHAT_ID, 'retry');
+    expect(serviceMocks.chatStore.acceptChat).toHaveBeenCalledWith(CHAT_ID, {
+      acceptedAt: expect.any(String),
+    });
+  });
 
   it('publishes a caption and uploaded media together with attachment metadata', async () => {
     const attachment = { url: 'https://media.example/image.png', mimeType: 'image/png', size: 4 };
